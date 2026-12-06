@@ -10,7 +10,7 @@ set -eu
 
 APP=printserver
 STATE=/var/lib/$APP/provisioned
-ADMIN_USER=admin
+ADMIN_USER="admin"
 PW_FILE=/root/$APP-admin-password
 
 log() { echo "$APP-firstboot: $*"; }
