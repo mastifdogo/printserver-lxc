@@ -1,0 +1,18 @@
+# /etc/systemd/system/ipp-usb-standalone.service
+# The packaged ipp-usb.service is started by udev when a device is plugged
+# in; a container gets no udev events, so ipp-usb runs all the time and
+# watches the USB bus itself.
+[Unit]
+Description=IPP-over-USB printers and scanners (always running)
+Requires=avahi-daemon.service
+After=avahi-daemon.service printserver-firstboot.service
+Conflicts=ipp-usb.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/ipp-usb standalone
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

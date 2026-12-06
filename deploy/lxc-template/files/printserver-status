@@ -1,0 +1,37 @@
+#!/bin/sh
+# Shows what the print server can see: the first thing to run when a printer
+# or scanner doesn't show up.
+line() { printf '\n== %s\n' "$*"; }
+
+line "Services"
+for u in printserver-firstboot cups avahi-daemon ipp-usb-standalone airsaned tailscaled; do
+	printf '  %-22s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
+done
+
+line "USB devices passed into this container"
+if [ -d /dev/bus/usb ]; then
+	lsusb 2>/dev/null || echo "  lsusb failed"
+	for n in /dev/bus/usb/*/*; do
+		[ -c "$n" ] || continue
+		[ -w "$n" ] || echo "  $n is not writable here: the host has not opened it up (README: USB)"
+	done
+else
+	echo "  none: /dev/bus/usb is missing. Run deploy/host/pve-printserver-setup.sh on the Proxmox host."
+fi
+
+line "Printers CUPS can add (lpinfo -v)"
+lpinfo -v 2>/dev/null | grep -Ev '^network (https?|ipps?|lpd|socket|smb|beh)$' || echo "  CUPS did not answer"
+
+line "Printers already set up (lpstat -v)"
+lpstat -v 2>/dev/null || echo "  none"
+
+line "Scanners (scanimage -L)"
+scanimage -L 2>/dev/null || echo "  none"
+
+line "Addresses"
+echo "  LAN:      $(hostname -I 2>/dev/null)"
+if [ -e /dev/net/tun ]; then
+	echo "  Tailnet:  $(tailscale ip -4 2>/dev/null || echo 'not logged in: run  tailscale up')"
+else
+	echo "  Tailnet:  /dev/net/tun not passed in (README: Tailscale)"
+fi

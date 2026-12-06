@@ -1,0 +1,160 @@
+# Builds the print server's Proxmox LXC template and publishes it as a
+# GitHub Release.
+#
+# Run it by pushing a version tag (git tag v1.2.3 && git push origin v1.2.3),
+# or from the Actions tab: Release → Run workflow → enter a tag (it is created
+# on the selected branch's latest commit).
+#
+# Release assets:
+#   debian-13-printserver_<tag>_amd64.tar.zst    Proxmox CT template
+#   pve-printserver-setup.sh                     run once on the Proxmox host
+#   SHA256SUMS
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create, e.g. v1.2.3 (a tag with a suffix, such as v1.2.3-rc.1, is published as a pre-release)'
+        required: true
+        type: string
+
+permissions:
+  contents: write # create the release and upload assets
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ inputs.tag || github.ref_name }}
+      SUITE: trixie # the Debian release the template is built on
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag
+        run: |
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::release tags must look like v1.2.3 or v1.2.3-rc.1 (got '$VERSION')"
+            exit 1
+          fi
+
+      - name: Check the scripts
+        run: |
+          shellcheck -S warning deploy/lxc-template/build-lxc-template.sh deploy/lxc-template/printserver-firstboot.sh \
+            deploy/lxc-template/files/printserver-status deploy/host/pve-printserver-setup.sh
+
+      - name: Install image build tools
+        # mmdebstrap and Debian's archive keyring come straight from Debian's
+        # servers, checksummed. The runner's own (Ubuntu) keyring doesn't know
+        # a new Debian release's signing keys, so the keyring is taken from
+        # the release being built.
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          get() { curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 "$1" -o "$2"; }
+          get "https://deb.debian.org/debian/dists/$SUITE/main/binary-all/Packages.xz" "$work/Packages.xz"
+          for pkg in debian-archive-keyring mmdebstrap; do
+            read -r file sum < <(xz -dc "$work/Packages.xz" | awk -v p="$pkg" '
+              $1 == "Package:" { hit = ($2 == p) }
+              hit && $1 == "Filename:" { f = $2 }
+              hit && $1 == "SHA256:" { s = $2 }
+              hit && f && s { print f, s; exit }') || true
+            [ -n "$file" ] || { echo "::error::$pkg not found on deb.debian.org"; exit 1; }
+            get "https://deb.debian.org/debian/$file" "$work/$pkg.deb"
+            echo "$sum  $work/$pkg.deb" | sha256sum -c -
+          done
+          # Its dependencies (perl, apt) are already on the runner.
+          sudo dpkg -i --force-depends "$work/debian-archive-keyring.deb" "$work/mmdebstrap.deb"
+          command -v zstd >/dev/null
+          mmdebstrap --version
+
+      - name: Build the LXC template
+        run: |
+          sudo deploy/lxc-template/build-lxc-template.sh --version "$VERSION"
+          sudo chown -R "$(id -u):$(id -g)" dist
+
+      - name: Check the template
+        # Catches an image nobody could log in to, or one with shared secrets,
+        # before it is published.
+        run: |
+          pip install --quiet zstandard
+          python3 deploy/lxc-template/check-template.py dist/debian-*-printserver_"$VERSION"_amd64.tar.zst \
+            --require usr/sbin/cupsd --require usr/local/bin/airsaned --require usr/sbin/tailscaled \
+            --require usr/sbin/ipp-usb --require usr/local/sbin/printserver-firstboot
+
+      - name: Try first boot in the image
+        # Not a booted container: it unpacks the template and runs the
+        # first-boot script and a few programs inside it.
+        run: |
+          set -euo pipefail
+          mkdir rootfs
+          sudo tar --zstd -xpf dist/debian-*-printserver_"$VERSION"_amd64.tar.zst -C rootfs
+          sudo mkdir -p rootfs/dev rootfs/proc
+          sudo mount --bind /dev rootfs/dev
+          sudo mount -t proc proc rootfs/proc
+          trap 'sudo umount rootfs/proc rootfs/dev' EXIT
+          sudo chroot rootfs /usr/local/sbin/printserver-firstboot
+          sudo chroot rootfs /usr/local/sbin/printserver-firstboot | grep -q 'already provisioned'
+          sudo chroot rootfs sh -euc '
+            id admin | grep -q lpadmin
+            [ "$(stat -c %a /root/printserver-admin-password)" = 600 ]
+            [ -s /etc/ssh/ssh_host_ed25519_key ]
+            grep -q "password in /root/printserver-admin-password" /etc/motd
+            cupsd -t
+            ! ldd /usr/local/bin/airsaned | grep "not found"
+            grep -q "= all" /etc/ipp-usb/ipp-usb.conf
+            cat /usr/lib/systemd/system/airsaned.service /etc/default/airsane 2>/dev/null || true
+            for u in printserver-firstboot cups avahi-daemon airsaned ipp-usb-standalone tailscaled ssh; do
+              printf "%s: " "$u"; systemctl is-enabled "$u"
+            done
+            dpkg-query -W cups tailscale ipp-usb sane-airscan
+          '
+
+      - name: Checksums
+        run: |
+          cp deploy/host/pve-printserver-setup.sh dist/
+          cd dist && sha256sum debian-*-printserver_"$VERSION"_amd64.tar.zst pve-printserver-setup.sh > SHA256SUMS && cat SHA256SUMS
+
+      - name: Release notes
+        run: |
+          tpl=$(cd dist && ls debian-*-printserver_"$VERSION"_amd64.tar.zst)
+          sum=$(awk -v f="$tpl" '$2 == f { print $1 }' dist/SHA256SUMS)
+          cat > notes.md <<EOF
+          ## Proxmox LXC template
+
+          Template: \`$tpl\`
+          SHA-256: \`$sum\`
+
+          Put the template in \`/var/lib/vz/template/cache\` on the Proxmox host
+          (storage → CT Templates → Upload), create an unprivileged container
+          from it with **nesting** on, then run \`pve-printserver-setup.sh <ctid>\`
+          on the host and start the container. The steps are in the
+          [README]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#readme).
+
+          AirSane built from commit \`$(cat dist/airsane-commit)\`.
+          EOF
+          cat notes.md
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(dist/debian-*-printserver_"$VERSION"_amd64.tar.zst dist/pve-printserver-setup.sh dist/SHA256SUMS)
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            # A re-run: replace the assets, keep the release.
+            gh release upload "$VERSION" "${assets[@]}" --clobber
+            gh release edit "$VERSION" --notes-file notes.md
+          else
+            prerelease=()
+            [[ "$VERSION" == *-* ]] && prerelease=(--prerelease)
+            gh release create "$VERSION" "${assets[@]}" \
+              --title "Print server $VERSION" --notes-file notes.md --target "$GITHUB_SHA" "${prerelease[@]}"
+          fi

@@ -1,0 +1,17 @@
+# /etc/systemd/system/printserver-firstboot.service: runs once per container.
+[Unit]
+Description=Print server first-boot setup (host keys, admin login)
+ConditionPathExists=!/var/lib/printserver/provisioned
+After=local-fs.target
+Before=cups.service cups.socket cups.path ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/printserver-firstboot
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=5min
+
+[Install]
+WantedBy=multi-user.target

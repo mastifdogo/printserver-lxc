@@ -1,0 +1,57 @@
+#!/bin/sh
+# First boot of a container made from the template. Installed as
+# /usr/local/sbin/printserver-firstboot and run once by
+# printserver-firstboot.service, before CUPS. It gives every container its own:
+#   - SSH host keys (if Proxmox didn't make them) and TLS key
+#   - "admin" login for the CUPS pages, with a random password
+# Safe to run again: it stops at once if the state file exists, and each step
+# checks before it acts. Works without systemd, so it can be tried in a chroot.
+set -eu
+
+APP=printserver
+STATE=/var/lib/$APP/provisioned
+ADMIN_USER=admin
+PW_FILE=/root/$APP-admin-password
+
+log() { echo "$APP-firstboot: $*"; }
+[ -f "$STATE" ] && { log "already provisioned"; exit 0; }
+
+if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+	log "generating SSH host keys"
+	ssh-keygen -A
+fi
+
+if [ ! -s /etc/ssl/private/ssl-cert-snakeoil.key ] && command -v make-ssl-cert >/dev/null 2>&1; then
+	log "generating this container's TLS key"
+	make-ssl-cert generate-default-snakeoil --force-overwrite >/dev/null 2>&1 || log "WARNING: make-ssl-cert failed (CUPS makes its own certificate anyway)"
+fi
+
+# The login for changing things in CUPS (adding a printer, its settings).
+# Printing and scanning themselves need no login.
+if ! id "$ADMIN_USER" >/dev/null 2>&1; then
+	log "creating the CUPS login '$ADMIN_USER'"
+	useradd --create-home --shell /bin/bash --groups lpadmin "$ADMIN_USER"
+fi
+if [ ! -s "$PW_FILE" ]; then
+	pw=$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | cut -c1-16)
+	[ "${#pw}" -ge 12 ] || { log "could not make a password"; exit 1; }
+	(umask 077 && printf '%s\n' "$pw" >"$PW_FILE")
+	printf '%s:%s\n' "$ADMIN_USER" "$pw" | chpasswd
+fi
+
+cat >/etc/motd <<MOTD
+
+  Print server                       (addresses: hostname -I)
+  Printers:   https://<address>:631/   add one under Administration
+              login: $ADMIN_USER / the password in $PW_FILE
+  Scanner:    http://<address>:8090/   scan from a browser
+  What the server sees:   printserver-status
+  Tailscale:  tailscale up             (after the host passes in /dev/net/tun)
+  Logs:       journalctl -u cups -u airsaned -u ipp-usb-standalone
+
+MOTD
+
+# Last, so a run that failed part-way is tried again at the next boot.
+mkdir -p "$(dirname "$STATE")"
+date -u +%Y-%m-%dT%H:%M:%SZ >"$STATE"
+log "done"
