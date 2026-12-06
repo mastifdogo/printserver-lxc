@@ -125,18 +125,23 @@ jobs:
 
       - name: Release notes
         run: |
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$VERSION"
           tpl=$(cd dist && ls debian-*-printserver_"$VERSION"_amd64.tar.zst)
           sum=$(awk -v f="$tpl" '$2 == f { print $1 }' dist/SHA256SUMS)
           cat > notes.md <<EOF
           ## Proxmox LXC template
 
-          Template: \`$tpl\`
-          SHA-256: \`$sum\`
+          On the Proxmox host (the node's shell, as root):
 
-          Put the template in \`/var/lib/vz/template/cache\` on the Proxmox host
-          (storage → CT Templates → Upload), create an unprivileged container
-          from it with **nesting** on, then run \`pve-printserver-setup.sh <ctid>\`
-          on the host and start the container. The steps are in the
+          \`\`\`sh
+          wget -P /var/lib/vz/template/cache $base/$tpl
+          echo "$sum  /var/lib/vz/template/cache/$tpl" | sha256sum -c
+          wget -P /root $base/pve-printserver-setup.sh
+          \`\`\`
+
+          Create an unprivileged container from the template with **nesting**
+          on, then run \`sh /root/pve-printserver-setup.sh <ctid>\` and start the
+          container. The steps are in the
           [README]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#readme).
 
           AirSane built from commit \`$(cat dist/airsane-commit)\`.

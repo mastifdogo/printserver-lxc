@@ -16,11 +16,15 @@ into the Proxmox host into a network one:
 
 ## Install
 
-1. **Get the template.** From the latest
-   [release](../../releases), download `debian-13-printserver_<tag>_amd64.tar.zst`
-   and `pve-printserver-setup.sh`. In Proxmox: your storage → CT Templates →
-   Upload the `.tar.zst`. (This repository is private, so `wget` on the host
-   needs a login; uploading from the browser doesn't.)
+1. **Get the template.** In the Proxmox node's shell, with the tag of the
+   latest [release](../../releases) (its notes have these lines ready to
+   copy, with the checksum):
+
+   ```sh
+   cd /var/lib/vz/template/cache
+   wget https://github.com/mastifdogo/printserver-lxc/releases/download/<tag>/debian-13-printserver_<tag>_amd64.tar.zst
+   wget -P /root https://github.com/mastifdogo/printserver-lxc/releases/download/<tag>/pve-printserver-setup.sh
+   ```
 
 2. **Create the container.** Create CT → the template → **Unprivileged:
    yes** → a root password (this is the console password) → 1 core, 512 MB
@@ -35,11 +39,10 @@ into the Proxmox host into a network one:
    ```
 
 3. **Pass the USB device and Tailscale's network device in.** A template
-   can't carry this; it is set on the host, once. Copy
-   `pve-printserver-setup.sh` to the host and, in the node's shell:
+   can't carry this; it is set on the host, once. In the node's shell:
 
    ```sh
-   sh pve-printserver-setup.sh <ctid>
+   sh /root/pve-printserver-setup.sh <ctid>
    pct start <ctid>
    ```
 
@@ -47,7 +50,7 @@ into the Proxmox host into a network one:
    devices and `/dev/net/tun`) and a udev rule on the host that lets the
    container use USB printers. For a scanner that is not also a printer, add
    its vendor id (the `04a9` in `ID 04a9:190d` from `lsusb`):
-   `sh pve-printserver-setup.sh <ctid> 04a9`.
+   `sh /root/pve-printserver-setup.sh <ctid> 04a9`.
 
 4. **See what the server found.**
 
