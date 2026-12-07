@@ -97,7 +97,7 @@ if [ -n "$raven_so" ]; then
 		cat "$dep/raven/prebuilt/version" >"$share/raven-backend"
 		log "Raven Compact scanner driver installed ($(cat "$share/raven-backend"))"
 	else
-		log "Raven Compact driver not installed: it is built for SANE $(basename "$raven_so" | sed 's/.*\.so\.//'), which this system does not have"
+		log "Raven Compact driver not installed: it is built for $(cat "$dep/raven/prebuilt/version" 2>/dev/null), and this system has a different SANE"
 	fi
 fi
 

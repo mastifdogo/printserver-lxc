@@ -33,6 +33,6 @@ scanimage -L >/dev/null 2>&1 || { echo "scanimage fails with the rebuilt backend
 mkdir -p "$here/prebuilt"
 rm -f "$here"/prebuilt/libsane-avision.so.1.*
 cp "$built" "$here/prebuilt/"
-echo "SANE $(basename "$built" | sed 's/.*\.so\.//'), raven-driver $(cut -c1-12 "$here/SOURCE-COMMIT")" >"$here/prebuilt/version"
+echo "SANE $(scanimage --version | sed -n 's/.*(sane-backends) \([0-9][0-9.]*[0-9]\).*/\1/p' | head -n1), raven-driver $(cut -c1-12 "$here/SOURCE-COMMIT")" >"$here/prebuilt/version"
 chmod -R a+rX "$here/prebuilt"
 echo "built: $(cat "$here/prebuilt/version")"

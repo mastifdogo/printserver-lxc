@@ -133,7 +133,9 @@ jobs:
             [ "$(stat -c %a /etc/printserver/admin.hash)" = 600 ]
             [ "$(cat /usr/local/share/printserver/version)" = "$0" ]
             cat /usr/local/share/printserver/raven-backend
-            scanimage -L
+            # Only the rebuilt avision backend, as the calibration uses it. (All backends
+            # together need the D-Bus daemon, which an unpacked image does not run.)
+            SANE_CONFIG_DIR=/usr/local/share/printserver/raven-sane.d scanimage -L
             python3 /usr/local/lib/printserver/raven/make-flatfield.py --help >/dev/null
             dpkg-query -W cups tailscale ipp-usb sane-airscan python3
           ' "$VERSION"
