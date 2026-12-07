@@ -187,12 +187,29 @@ $('add-form').addEventListener('submit', (e) => {
     $('add-form').hidden = true; $('add-panel').hidden = true;
   }, 'Added ' + name + '.');
 });
+// The address to paste in Ledger (Auto sort → Scan tab → the scanner's address), or any AirScan app.
+function copyButton(text) {
+  return h('button', {onclick: async (e) => {
+    try { await navigator.clipboard.writeText(text); e.target.textContent = 'Copied'; }
+    catch (err) { getSelection().selectAllChildren(e.target.previousSibling); e.target.textContent = 'Press Ctrl+C'; }
+    setTimeout(() => { e.target.textContent = 'Copy'; }, 2000);
+  }}, 'Copy');
+}
+function ledgerAddresses(list) {
+  const line = (label, url) => h('div', {class: 'actions'}, h('small', null, label), h('code', null, url), copyButton(url));
+  return h('div', {class: 'ledger'},
+    h('h3', null, 'Scanning into Ledger'),
+    h('p', {class: 'hint'}, 'In Ledger: Auto sort → Scan → enter the scanner\'s address (an admin), then scan from any device. "Find scanners" there finds these too when Ledger is on the same network.'),
+    list.map((s) => h('div', {class: 'item'}, h('div', {class: 'what'}, h('strong', null, s.name),
+      line('Address', s.url), s.tailscale ? line('On the tailnet', s.tailscale) : null))));
+}
 $('find-scanners').addEventListener('click', async (e) => {
   e.target.disabled = true;
   $('scanners').replaceChildren(h('p', {class: 'hint'}, 'Looking for scanners…'));
   try {
     const r = await api('/api/scanners');
     const rows = r.scanners.map((s) => h('div', {class: 'item'}, h('div', {class: 'what'}, h('strong', null, (s.vendor + ' ' + s.model).trim()), tag(s.kind), h('small', null, s.device))));
+    if (r.ledger && r.ledger.length) rows.unshift(ledgerAddresses(r.ledger), ...(r.scanners.length ? [h('h3', null, 'Scanners the server sees')] : []));
     if (r.driverless) rows.push(h('h3', null, 'Driverless USB devices (shared directly)'), h('pre', null, r.driverless));
     $('scanners').replaceChildren(...(rows.length ? rows : [h('p', {class: 'hint'}, 'No scanner found. Check "USB devices" below, then "Rescan devices".')]));
   } catch (err) { $('scanners').replaceChildren(h('p', {class: 'error'}, err.message)); }

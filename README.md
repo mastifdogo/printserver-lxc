@@ -85,12 +85,20 @@ into the Proxmox host into a network one:
    as a network scanner, and "Open the scan page" scans from a browser.
    "Look for scanners" shows which ones the server sees.
 
+8. **Scanning into Ledger** (the Auto sort module): "Look for scanners"
+   also lists, under *Scanning into Ledger*, each scanner's address, such
+   as `http://192.168.1.50:8090/eSCL` (and its tailnet address once
+   Tailscale is up), with a Copy button. In Ledger an admin opens Auto sort
+   → **Scan**, enters that address (or presses Find scanners there, when
+   Ledger is on the same network), and then anyone scans from Ledger; each
+   scan lands in its Inbox as a PDF.
+
 ## The admin page
 
 | Section | What it does |
 |---|---|
 | Printers | Add, remove, pause, share or stop sharing, set the default, print a test page, cancel waiting jobs. |
-| Scanners | Lists the scanners; opens AirSane's scan page (port 8090). |
+| Scanners | Lists the scanners and the address to enter in Ledger (or any AirScan app) for each; opens AirSane's scan page (port 8090). |
 | USB devices | What the host passes in, and whether the container may use each device. "Rescan devices" after plugging something in. |
 | Services | State, last log lines and a restart button for each. |
 | Updates | The installed version, whether a newer one exists, and "Install update". |

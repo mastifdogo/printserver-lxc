@@ -49,3 +49,7 @@ form.row label { flex: 1 1 200px; margin: 0; }
 .tag.bad { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
 .tag.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
 #add-panel { border-top: 1px solid var(--line); margin-top: 10px; }
+.ledger { margin-bottom: 8px; }
+.ledger .actions { align-items: center; margin-top: 4px; }
+.ledger .actions small { display: inline-block; width: 7.5em; }
+.ledger code { overflow-wrap: anywhere; user-select: all; }
