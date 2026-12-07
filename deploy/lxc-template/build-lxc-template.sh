@@ -33,7 +33,7 @@ PACKAGES=(
 # Only needed to compile AirSane; removed again before the image is packed.
 BUILD_DEPS=(cmake make g++ libsane-dev libjpeg-dev libpng-dev libavahi-client-dev libusb-1.0-0-dev)
 AIRSANE_REPO=https://github.com/SimulPiscator/AirSane.git
-AIRSANE_REF=master
+AIRSANE_REF="" # default: the commit in deploy/airsane/COMMIT, which unknown-height.patch is made for
 # The print server's own units are enabled by deploy/install.sh.
 UNITS=(cups.service avahi-daemon.service airsaned.service ssh.service)
 # Files that must exist in the finished image; the build fails if one is missing.
@@ -60,7 +60,7 @@ Usage: $0 --release FILE [options]
 
   --release FILE     the release tarball from "make release" (dist/printserver-<version>.tar.gz)
   --version V        version in the file name (default: from the tarball's name)
-  --airsane-ref REF  AirSane branch, tag or commit to build (default: $AIRSANE_REF)
+  --airsane-ref REF  AirSane branch, tag or commit to build (default: the one in deploy/airsane/COMMIT)
   --mirror URL       Debian mirror (default: $MIRROR)
   --out DIR          output directory (default: ./dist)
 USAGE
@@ -120,9 +120,11 @@ if command -v gpg >/dev/null; then
 	gpg --show-keys "$ts_key" 2>/dev/null | grep -qi tailscale || die "the file from pkgs.tailscale.com is not Tailscale's key"
 fi
 
+[ -n "$AIRSANE_REF" ] || AIRSANE_REF=$(cat "$stage/deploy/airsane/COMMIT")
 log "fetching AirSane ($AIRSANE_REF)"
 git clone --quiet "$AIRSANE_REPO" "$work/airsane"
 git -C "$work/airsane" checkout --quiet "$AIRSANE_REF"
+git -C "$work/airsane" apply "$stage/deploy/airsane/unknown-height.patch" || die "deploy/airsane/unknown-height.patch does not apply to AirSane $AIRSANE_REF"
 airsane_commit=$(git -C "$work/airsane" rev-parse HEAD)
 log "AirSane is at $airsane_commit"
 rm -rf "$work/airsane/.git"
@@ -183,6 +185,8 @@ in_root cupsd -t >/dev/null 2>&1 || { echo "cupsd rejects deploy/files/cupsd.con
 grep -Eq '^[[:space:]]*interface[[:space:]]*= all' "\$root/etc/ipp-usb/ipp-usb.conf" ||
 	{ echo "could not set 'interface = all' in ipp-usb.conf" >&2; exit 1; }
 in_root systemctl enable ${UNITS[*]} >/dev/null 2>&1
+if [ -e "$stage/deploy/airsane/prebuilt/version" ]; then need usr/local/share/$APP/airsane; fi
+in_root grep -qa 'image height was unknown' /usr/local/bin/airsaned || { echo "airsaned lacks the unknown-height patch" >&2; exit 1; }
 # The Raven Compact backend travels in the release when the workflow built it.
 if [ -e "$stage/deploy/raven/prebuilt/version" ]; then
 	need usr/local/share/$APP/raven-backend

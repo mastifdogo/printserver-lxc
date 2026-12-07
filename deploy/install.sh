@@ -101,6 +101,21 @@ if [ -n "$raven_so" ]; then
 	fi
 fi
 
+# AirSane with this project's patch (deploy/airsane), in place of the one the
+# server has. Written beside it and moved over, so a running airsaned is not
+# disturbed until it is restarted below.
+air="$dep/airsane/prebuilt/airsaned"
+if [ -f "$air" ] && [ -x /usr/local/bin/airsaned ]; then
+	if ldd "$air" 2>/dev/null | grep -q 'not found'; then
+		log "AirSane not updated: this system lacks a library the new one needs"
+	else
+		install -m 0755 "$air" /usr/local/bin/airsaned.new
+		mv -f /usr/local/bin/airsaned.new /usr/local/bin/airsaned
+		cat "$dep/airsane/prebuilt/version" >"$share/airsane"
+		log "AirSane installed ($(cat "$share/airsane"))"
+	fi
+fi
+
 if [ ! -f /etc/printserver/printserver.env ]; then
 	(umask 077 && cat >/etc/printserver/printserver.env <<'ENV'
 # Settings for the print server's updater. All optional.
@@ -126,7 +141,7 @@ if [ -d /run/systemd/system ]; then
 	systemctl daemon-reload
 	systemctl start printserver-update-check.timer || true
 	[ "$first_install" = 1 ] && ! grep -q 'Admin page' /etc/motd 2>/dev/null && sed -i 's|^  What the server sees:|  Admin page: https://<address>/        same login\n  What the server sees:|' /etc/motd 2>/dev/null || true
-	[ -f "$share/raven-backend" ] && systemctl try-restart airsaned.service || true
+	systemctl try-restart airsaned.service || true
 	# Last: the admin page may be what started this update.
 	systemctl restart --no-block printserver-admin.service
 fi

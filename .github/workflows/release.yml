@@ -61,6 +61,15 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" deploy/raven/prebuilt
           ls -l deploy/raven/prebuilt && cat deploy/raven/prebuilt/version
 
+      - name: Build and test AirSane
+        # With this project's patch for scanners that can't tell the page
+        # height in advance; the script scans from SANE's test scanner to check it.
+        timeout-minutes: 20
+        run: |
+          docker run --rm -v "$PWD:/src" "debian:$SUITE" sh /src/deploy/airsane/build-airsane.sh
+          sudo chown -R "$(id -u):$(id -g)" deploy/airsane/prebuilt
+          cat deploy/airsane/prebuilt/version
+
       - name: Build the release tarball
         run: make release VERSION="$VERSION" # → dist/printserver-$VERSION.tar.gz
 
@@ -132,7 +141,8 @@ jobs:
             done
             [ "$(stat -c %a /etc/printserver/admin.hash)" = 600 ]
             [ "$(cat /usr/local/share/printserver/version)" = "$0" ]
-            cat /usr/local/share/printserver/raven-backend
+            cat /usr/local/share/printserver/raven-backend /usr/local/share/printserver/airsane
+            grep -qa "image height was unknown" /usr/local/bin/airsaned
             # Only the rebuilt avision backend, as the calibration uses it. (All backends
             # together need the D-Bus daemon, which an unpacked image does not run.)
             SANE_CONFIG_DIR=/usr/local/share/printserver/raven-sane.d scanimage -L

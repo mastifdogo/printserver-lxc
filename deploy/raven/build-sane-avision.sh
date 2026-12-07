@@ -113,6 +113,26 @@ insert("  dev->inquiry_new_protocol = BIT (result[39],2);\n", """  /* raven-driv
 
 """, after=False)
 
+# b2) Double-sided scanning, for trying out only. The Compact does not report
+#    a second sensor, so the backend offers no "ADF Duplex" source. With
+#    RAVEN_DUPLEX set it is offered anyway: "interlaced" treats the two sides
+#    as arriving mixed line by line, any other value as one after the other.
+#    Nobody has seen which of the two the Compact does, or whether its
+#    firmware accepts the request at all. SANE_DEBUG_AVISION=1 logs the
+#    bytes the scanner answered with.
+insert("  dev->inquiry_paper_length = BIT (result[95], 5);\n", """  /* raven-driver: RAVEN_DUPLEX */
+  if (dev->hw->usb_vendor == 0x0638 && dev->hw->usb_product == 0x3200) {
+    const char* want = getenv ("RAVEN_DUPLEX");
+    DBG (1, "raven: inquiry bytes 62=%02x 94=%02x 95=%02x, duplex=%d interlaced=%d\\n",
+         result[62], result[94], result[95], dev->inquiry_duplex, dev->inquiry_duplex_interlaced);
+    if (want && *want && strcmp (want, "off") != 0) {
+      dev->inquiry_duplex = 1;
+      dev->inquiry_duplex_interlaced = strcmp (want, "interlaced") == 0;
+    }
+  }
+
+""", after=False)
+
 # c) Command filter. The Compact's firmware reboots on TEST UNIT READY (00)
 #    and READ detect accessories (28:64), so those are skipped by default for
 #    it. RAVEN_SKIP_OPS overrides the list (empty = skip nothing); tokens are

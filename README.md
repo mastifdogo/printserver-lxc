@@ -137,6 +137,10 @@ in it is shared on the network like any other scanner.
    at a time. The page refuses a sheet that is not blank, or a text page
    with too little on it, and the corrections then apply to every scan.
 
+Double-sided scanning is not available yet: the scanner does not tell the
+driver it has a second sensor. The driver has a switch for trying it out
+(`RAVEN_DUPLEX`, see `deploy/raven/build-sane-avision.sh`).
+
 Scanning over the scanner's Wi-Fi does not work: its network side speaks a
 format nobody has documented.
 

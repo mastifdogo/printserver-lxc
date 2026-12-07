@@ -1,0 +1,66 @@
+diff --git a/server/scanjob.cpp b/server/scanjob.cpp
+index 18df282..124fedd 100644
+--- a/server/scanjob.cpp
++++ b/server/scanjob.cpp
+@@ -750,6 +750,13 @@ ScanJob::Private::finishTransfer(std::ostream& os)
+     int linesWritten = 0;
+     mLastActive = ::time(nullptr);
+     std::vector<char> buffer(mpSession->parameters()->bytes_per_line);
++    // Sheet-fed and hand scanners report the image height as unknown (-1)
++    // because it depends on the paper. An encoder needs the height before
++    // the first line, so such an image is held in memory until the backend
++    // reports its end, and encoded then.
++    const bool unknownHeight = mpSession->parameters()->lines < 0;
++    const size_t maxHeldBytes = size_t(768) << 20;
++    std::vector<char> held;
+     SANE_Status status = SANE_STATUS_GOOD;
+     while (status == SANE_STATUS_GOOD && os && isProcessing()) {
+       status = mpSession->read(buffer).status();
+@@ -757,11 +764,22 @@ ScanJob::Private::finishTransfer(std::ostream& os)
+       if (status == SANE_STATUS_GOOD) {
+         // Some backends (e.g., hpaio) send more lines
+         // than announced. Keep reading until EOF, but discard the excess.
+-        if (linesWritten >= pEncoder->height())
++        if (!unknownHeight && linesWritten >= pEncoder->height())
+           continue;
+         applyGamma(buffer);
+         if (!mColorScan && mDeviceOptions.synthesize_gray)
+           synthesizeGray(buffer);
++        if (unknownHeight) {
++          if (held.size() + pEncoder->bytesPerLine() > maxHeldBytes) {
++            std::cerr << "image of unknown height is too large, aborting" << std::endl;
++            mState = aborted;
++            mStateReason = PWG_ERRORS_DETECTED;
++            closeSession();
++          } else {
++            held.insert(held.end(), buffer.begin(), buffer.begin() + pEncoder->bytesPerLine());
++          }
++          continue;
++        }
+         try {
+           pEncoder->writeLine(buffer.data());
+           ++linesWritten;
+@@ -775,6 +793,23 @@ ScanJob::Private::finishTransfer(std::ostream& os)
+         }
+       }
+     }
++    if (unknownHeight && status == SANE_STATUS_EOF && isProcessing() && !held.empty()) {
++      const int bytesPerLine = pEncoder->bytesPerLine();
++      const int lines = held.size() / bytesPerLine;
++      std::clog << "image height was unknown, got " << lines << " lines" << std::endl;
++      pEncoder->setHeight(lines);
++      try {
++        for (; linesWritten < lines; ++linesWritten)
++          pEncoder->writeLine(held.data() + size_t(linesWritten) * bytesPerLine);
++        if (!os.flush())
++          throw std::runtime_error("Could not send data, state: " + describeStreamState(os));
++      } catch (const std::runtime_error& e) {
++        std::cerr << e.what() << ", aborting" << std::endl;
++        mState = aborted;
++        mStateReason = PWG_ERRORS_DETECTED;
++        closeSession();
++      }
++    }
+     // Some backends (e.g., hpaio) may deliver fewer lines
+     // than announced. Pad the rest of the image with white lines.
+     if (status == SANE_STATUS_EOF && isProcessing() &&
