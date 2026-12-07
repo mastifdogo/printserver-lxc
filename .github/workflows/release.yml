@@ -52,6 +52,15 @@ jobs:
           shellcheck -S warning deploy/lxc-template/build-lxc-template.sh deploy/lxc-template/printserver-firstboot.sh \
             deploy/install.sh deploy/files/printserver-status deploy/host/pve-printserver-setup.sh
 
+      - name: Build the Raven Compact scanner backend
+        # SANE's avision backend with the Raven Compact added, built inside the
+        # Debian release the template uses. It travels in the release tarball.
+        timeout-minutes: 20
+        run: |
+          docker run --rm -v "$PWD:/src" "debian:$SUITE" sh /src/deploy/raven/build-backend.sh
+          sudo chown -R "$(id -u):$(id -g)" deploy/raven/prebuilt
+          ls -l deploy/raven/prebuilt && cat deploy/raven/prebuilt/version
+
       - name: Build the release tarball
         run: make release VERSION="$VERSION" # → dist/printserver-$VERSION.tar.gz
 
@@ -123,6 +132,9 @@ jobs:
             done
             [ "$(stat -c %a /etc/printserver/admin.hash)" = 600 ]
             [ "$(cat /usr/local/share/printserver/version)" = "$0" ]
+            cat /usr/local/share/printserver/raven-backend
+            scanimage -L
+            python3 /usr/local/lib/printserver/raven/make-flatfield.py --help >/dev/null
             dpkg-query -W cups tailscale ipp-usb sane-airscan python3
           ' "$VERSION"
           # The admin page, over HTTPS with the certificate first boot made.
@@ -136,7 +148,7 @@ jobs:
           [ "$(curl -ks -o /dev/null -w "%{http_code}" -H "Content-Type: application/json" -d '{"password":"wrong"}' https://localhost:8443/api/login)" = 401 ]
           curl -ksf -c jar -H "Content-Type: application/json" -d "{\"password\":\"$pw\"}" https://localhost:8443/api/login
           curl -ksf -b jar https://localhost:8443/api/state | tee state.json | python3 -m json.tool
-          python3 -c 'import json,sys; s=json.load(open("state.json")); assert s["update"]["installed"]==sys.argv[1] and s["password_file"] is True, s' "$VERSION"
+          python3 -c 'import json,sys; s=json.load(open("state.json")); assert s["update"]["installed"]==sys.argv[1] and s["password_file"] is True and s["raven"]["backend"], s' "$VERSION"
           sudo pkill -f "printserver_admin.py serve"
 
       - name: Checksums

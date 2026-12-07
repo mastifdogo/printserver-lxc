@@ -21,6 +21,19 @@ conf=/etc/pve/lxc/$ctid.conf
 [ -f "$conf" ] || { echo "no container $ctid on this node ($conf not found)" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 
+# A Proxmox "Device Passthrough" entry for the same devices makes the
+# container fail to start ("Failed to run autodev hooks"): Proxmox then
+# tries to create a device that the lines below already pass in.
+clash=$(grep -E '^dev[0-9]+:[[:space:]]*/dev/(bus/usb|net/tun)' "$conf" | cut -d: -f1 || true)
+if [ -n "$clash" ]; then
+	echo "Container $ctid already has device passthrough entries for USB or /dev/net/tun:" >&2
+	grep -E '^dev[0-9]+:[[:space:]]*/dev/(bus/usb|net/tun)' "$conf" | sed 's/^/  /' >&2
+	echo "This script passes in every USB device and /dev/net/tun itself, and the two" >&2
+	echo "together stop the container from starting. Remove them, then run this again:" >&2
+	for d in $clash; do echo "  pct set $ctid --delete $d" >&2; done
+	exit 1
+fi
+
 add() {
 	if grep -qxF "$1" "$conf"; then echo "  already there: $1"; else echo "$1" >>"$conf"; echo "  added: $1"; fi
 }
@@ -41,7 +54,11 @@ rules=/etc/udev/rules.d/99-printserver-usb.rules
 	echo "# Written by pve-printserver-setup.sh: lets an unprivileged container use USB printers and scanners."
 	echo '# Any device with a printer interface (class 07), which covers printer/scanner combinations:'
 	echo 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:0701*", MODE="0666"'
-	[ -f "$rules" ] && grep '^SUBSYSTEM.*ATTR{idVendor}' "$rules" || true
+	echo '# The Raven Compact scanner (Avision 0638:3200): open it to the container, and release it from'
+	echo '# the kernel printer driver, which claims it and stops the scanner software from opening it:'
+	echo 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0638", ATTR{idProduct}=="3200", MODE="0666"'
+	echo 'ACTION=="bind", SUBSYSTEM=="usb", DRIVER=="usblp", ATTRS{idVendor}=="0638", ATTRS{idProduct}=="3200", RUN+="/bin/sh -c '"'"'echo -n %k > /sys/bus/usb/drivers/usblp/unbind'"'"'"'
+	[ -f "$rules" ] && grep '^SUBSYSTEM.*ATTR{idVendor}=="[0-9a-f]*", MODE' "$rules" || true
 	for v in "$@"; do
 		case "$v" in
 		[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])

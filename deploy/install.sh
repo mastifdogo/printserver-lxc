@@ -37,6 +37,9 @@ rm -rf "$lib.old"
 [ -d "$lib" ] && mv "$lib" "$lib.old"
 mv "$lib.new" "$lib"
 rm -rf "$lib.old"
+# The Raven Compact's calibration tools sit beside the admin page that runs them.
+mkdir -p "$lib/raven"
+cp "$dep/raven/make-flatfield.py" "$dep/raven/measure-color-fringe.py" "$lib/raven/"
 for prog in admin update; do
 	printf '#!/bin/sh\nexec python3 %s/printserver_%s.py "$@"\n' "$lib" "$prog" >"/usr/local/sbin/printserver-$prog"
 	chmod 0755 "/usr/local/sbin/printserver-$prog"
@@ -75,6 +78,29 @@ if [ -f /etc/avahi/avahi-daemon.conf ]; then
 	sed -i 's/^rlimit-nproc=/#rlimit-nproc=/' /etc/avahi/avahi-daemon.conf
 fi
 
+# The Raven Compact (Avision 0638:3200) needs SANE's avision backend rebuilt
+# with it added (deploy/raven). The release carries that backend ready-made
+# for one version of SANE; it replaces the system's only when that is the
+# version installed. dpkg-divert keeps a Debian update from undoing it.
+raven_so=$(ls "$dep"/raven/prebuilt/libsane-avision.so.1.* 2>/dev/null | head -n1 || true)
+if [ -n "$raven_so" ]; then
+	sane_dir=$(dirname "$(ls /usr/lib/*/sane/libsane-avision.so.1 2>/dev/null | head -n1)" 2>/dev/null || true)
+	target="$sane_dir/$(basename "$raven_so")"
+	if [ -n "$sane_dir" ] && [ "$sane_dir" != . ] && { [ -e "$target" ] || [ -e "$target.debian" ]; }; then
+		if ! dpkg-divert --list "$target" | grep -q .; then
+			dpkg-divert --quiet --add --rename --divert "$target.debian" "$target"
+		fi
+		install -m 0644 "$raven_so" "$target"
+		install -d "$share/raven-sane.d"
+		echo avision >"$share/raven-sane.d/dll.conf"
+		grep -viE '^[[:space:]]*usb[[:space:]]+0x0638[[:space:]]+0x3200' /etc/sane.d/avision.conf >"$share/raven-sane.d/avision.conf" 2>/dev/null || : >"$share/raven-sane.d/avision.conf"
+		cat "$dep/raven/prebuilt/version" >"$share/raven-backend"
+		log "Raven Compact scanner driver installed ($(cat "$share/raven-backend"))"
+	else
+		log "Raven Compact driver not installed: it is built for SANE $(basename "$raven_so" | sed 's/.*\.so\.//'), which this system does not have"
+	fi
+fi
+
 if [ ! -f /etc/printserver/printserver.env ]; then
 	(umask 077 && cat >/etc/printserver/printserver.env <<'ENV'
 # Settings for the print server's updater. All optional.
@@ -100,6 +126,7 @@ if [ -d /run/systemd/system ]; then
 	systemctl daemon-reload
 	systemctl start printserver-update-check.timer || true
 	[ "$first_install" = 1 ] && ! grep -q 'Admin page' /etc/motd 2>/dev/null && sed -i 's|^  What the server sees:|  Admin page: https://<address>/        same login\n  What the server sees:|' /etc/motd 2>/dev/null || true
+	[ -f "$share/raven-backend" ] && systemctl try-restart airsaned.service || true
 	# Last: the admin page may be what started this update.
 	systemctl restart --no-block printserver-admin.service
 fi

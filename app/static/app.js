@@ -9,8 +9,13 @@ function h(tag, attrs, ...children) {
     else if (v === true) el.setAttribute(k, '');
     else if (v !== false && v != null) el.setAttribute(k, v);
   }
-  for (const c of children.flat()) if (c != null && c !== false) el.append(c);
+  put(el, children, true);
   return el;
+}
+// Replaces (or adds to) an element's children; nested lists are fine, and null and false are left out.
+function put(el, children, add) {
+  const list = children.flat(Infinity).filter((c) => c != null && c !== false);
+  if (add) el.append(...list); else el.replaceChildren(...list);
 }
 const tag = (text, kind) => h('span', {class: 'tag ' + (kind || '')}, text);
 
@@ -56,6 +61,62 @@ async function load() {
   renderServices(s.services);
   renderTailscale(s.tailscale);
   renderUpdate(s.update);
+  renderRaven(s.raven);
+}
+
+// --- Raven Compact calibration ---------------------------------------------
+const FLAT_LABELS = {warmup: 'Warm-up scan (thrown away)', color1: 'First colour scan', color2: 'Second colour scan', gray: 'Gray scan'};
+
+// One sheet through the scanner: the button is busy until the scan is back.
+async function ravenScan(button, path, body, done) {
+  say('error', ''); say('notice', '');
+  const label = button.textContent;
+  button.disabled = true; button.textContent = 'Scanning…';
+  try {
+    const r = await api(path, body);
+    if (r.report) { $('raven-report').textContent = r.report; $('raven-report').hidden = false; }
+    say('notice', typeof done === 'function' ? done(r) : done);
+    await load();
+  } catch (e) { say('error', e.message); }
+  button.disabled = false; button.textContent = label;
+}
+
+function renderRaven(r) {
+  const card = $('raven-card');
+  card.hidden = !(r && (r.backend || r.connected));
+  if (card.hidden) return;
+  const when = (t) => new Date(t).toLocaleString();
+  put($('raven-status'), [h('p', null,
+    r.connected ? tag('connected', 'good') : tag('not connected', 'warn'),
+    r.backend ? tag('driver ' + r.backend, 'good') : tag('no driver: install the latest update', 'bad'),
+    r.flatfield ? tag('brightness calibrated', 'good') : tag('brightness not calibrated', 'warn'),
+    r.fringe.length ? tag('fringes calibrated', 'good') : tag('fringes not calibrated', 'warn')),
+    !r.connected && h('p', {class: 'hint'}, 'Switch the scanner\'s Wi-Fi off, connect it by USB, then press "Rescan devices" below.')]);
+  const ready = r.connected && r.backend;
+  $('raven-preview').disabled = !ready;
+
+  const next = r.flat_next;
+  put($('raven-flat'), [
+    h('ul', {class: 'steps'}, r.flat_steps.map((s, i) => h('li', {class: r.flat_done.includes(s) ? 'done' : s === next ? 'next' : ''},
+      (r.flat_done.includes(s) ? '✓ ' : (i + 1) + '. ') + FLAT_LABELS[s]))),
+    h('p', null,
+      h('button', {class: 'primary', disabled: !ready, onclick: (e) => ravenScan(e.target, '/api/raven/flatfield', {step: next},
+        (res) => res.finished ? 'Brightness calibration saved. It applies to every scan from now on.' : 'Scan accepted. Feed the blank sheet again for the next step.')},
+        'Feed the blank sheet, then press here (' + (r.flat_done.length + 1) + ' of ' + r.flat_steps.length + ')'), ' ',
+      r.flat_done.length ? h('button', {onclick: (e) => act(e.target, () => api('/api/raven/flatfield/restart', {}))}, 'Start over') : null, ' ',
+      r.flatfield ? h('button', {class: 'danger', onclick: (e) => { if (confirm('Remove the brightness calibration?')) act(e.target, () => api('/api/raven/reset', {what: 'flatfield'}), 'Brightness calibration removed.'); }}, 'Remove calibration') : null),
+    r.flatfield && h('p', {class: 'hint'}, 'Calibrated ' + when(r.flatfield) + '. Calibrate again whenever colours drift.')]);
+
+  const have = new Map(r.fringe.map((f) => [f.dpi, f]));
+  put($('raven-fringe'), [
+    h('p', null, r.fringe_dpis.map((dpi) => [h('button', {disabled: !ready, onclick: (e) => ravenScan(e.target, '/api/raven/fringe', {dpi}, 'Fringe correction for ' + dpi + ' dpi saved.')},
+      'Feed the text page, then scan at ' + dpi + ' dpi' + (have.has(dpi) ? ' ✓' : '')), ' ']),
+      r.fringe.length ? h('button', {class: 'danger', onclick: (e) => { if (confirm('Remove the fringe calibration?')) act(e.target, () => api('/api/raven/reset', {what: 'fringe'}), 'Fringe calibration removed.'); }}, 'Remove calibration') : null),
+    r.fringe.length ? h('p', {class: 'hint'}, 'Saved: ' + r.fringe.map((f) => f.dpi + ' dpi (red ' + f.red.toFixed(2) + ', blue ' + f.blue.toFixed(2) + ' lines)').join(' · ')) : null]);
+
+  const img = $('raven-image');
+  img.hidden = !r.preview;
+  if (r.preview) img.src = '/api/raven/preview.png?t=' + encodeURIComponent(r.preview);
 }
 
 function renderPrinters(list) {
@@ -198,6 +259,7 @@ $('find-scanners').addEventListener('click', async (e) => {
   } catch (err) { $('scanners').replaceChildren(h('p', {class: 'error'}, err.message)); }
   e.target.disabled = false;
 });
+$('raven-preview').addEventListener('click', (e) => ravenScan(e.target, '/api/raven/preview', {}, 'Test scan done: see it below.'));
 $('rescan').addEventListener('click', (e) => act(e.target, () => api('/api/rescan', {}), 'Printing and scanning services restarted.'));
 $('update-check').addEventListener('click', (e) => act(e.target, () => api('/api/update/check', {})));
 $('update-install').addEventListener('click', (e) => {

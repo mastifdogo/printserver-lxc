@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Stands in for scanimage in the tests: writes a PNM of a blank sheet that is
+darker toward the ends, or (FAKE_PAGE=text) of a page of black lines."""
+import os
+import sys
+
+args = sys.argv[1:]
+mode = args[args.index("--mode") + 1]
+dpi = int(args[args.index("--resolution") + 1])
+if os.environ.get("FAKE_PAGE") == "fail":
+    sys.exit("scanimage: no SANE devices found")
+w, h = int(8.5 * dpi), int(4 * dpi)
+ch = 3 if mode == "Color" else 1
+text = os.environ.get("FAKE_PAGE") == "text"
+row_white = bytearray()
+for x in range(w):
+    fall = 1.0 - 0.35 * abs(x - w / 2) / (w / 2)
+    row_white += bytes([int(c * fall) for c in ((230, 215, 225) if ch == 3 else (220,))])
+row_text = bytearray(row_white)
+for x in range(w // 10, w - w // 10):
+    if (x // 6) % 3 == 0:
+        row_text[x * ch:(x + 1) * ch] = bytes([20] * ch)
+out = sys.stdout.buffer
+out.write(b"P%d\n%d %d\n255\n" % (6 if ch == 3 else 5, w, h))
+for y in range(h):
+    out.write(row_text if text and (y // 8) % 3 == 0 else row_white)

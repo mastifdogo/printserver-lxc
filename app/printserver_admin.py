@@ -25,6 +25,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import printserver_raven as raven
+
 ETC = os.environ.get("PRINTSERVER_ETC", "/etc/printserver")
 STATE = os.environ.get("PRINTSERVER_STATE", "/var/lib/printserver")
 SHARE = os.environ.get("PRINTSERVER_SHARE", "/usr/local/share/printserver")
@@ -332,6 +334,7 @@ def state():
         "tailscale": tailscale(),
         "update": update_status(),
         "password_file": os.path.exists(PW_FILE),
+        "raven": raven.status(),
     }
 
 
@@ -512,6 +515,12 @@ class Handler(BaseHTTPRequestHandler):
                                 "driverless": run(["ipp-usb", "status"], timeout=10)[1].strip()})
             elif url.path == "/api/drivers":
                 self.send_json({"drivers": drivers((q.get("q") or [""])[0])})
+            elif url.path == "/api/raven/preview.png":
+                try:
+                    with open(os.path.join(raven.WORK, "preview.png"), "rb") as f:
+                        self.send_body(200, f.read(), "image/png")
+                except OSError:
+                    self.send_json({"error": "No test scan yet."}, 404)
             elif url.path == "/api/logs":
                 self.send_json({"text": logs((q.get("unit") or [""])[0])})
             else:
@@ -555,7 +564,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "Log in first."}, 401)
         try:
             self.send_json(self.change(url.path, body) or {"ok": True})
-        except Refused as e:
+        except (Refused, raven.RavenError) as e:
             self.send_json({"error": str(e)}, 400)
 
     def login(self, body):
@@ -593,6 +602,19 @@ class Handler(BaseHTTPRequestHandler):
             restart([parts[1]])
         elif parts == ["rescan"]:
             restart(RESCAN)
+        elif parts == ["raven", "flatfield"]:
+            return raven.flat_step(str(body.get("step") or ""))
+        elif parts == ["raven", "flatfield", "restart"]:
+            raven.restart_flat()
+        elif parts == ["raven", "fringe"]:
+            try:
+                return raven.fringe_step(int(body.get("dpi") or 0))
+            except (TypeError, ValueError):
+                raise Refused("Unknown resolution.")
+        elif parts == ["raven", "preview"]:
+            return raven.preview()
+        elif parts == ["raven", "reset"]:
+            raven.reset(str(body.get("what") or ""))
         elif parts == ["update", "check"]:
             code, out, err = run(["printserver-update", "check"], timeout=90)
             if code != 0:

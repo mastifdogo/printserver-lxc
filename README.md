@@ -11,6 +11,9 @@ into the Proxmox host into a network one:
 - **Modern devices** (IPP-over-USB, i.e. most printers sold as "AirPrint")
   are put on the network directly by ipp-usb, printing and scanning, with
   nothing to configure.
+- **Raven Compact scanner**: this Avision-built sheet-fed scanner, which
+  Linux does not support by itself, works over USB and is shared like any
+  other scanner. The admin page calibrates its brightness and colours.
 - **Admin page**: one password-protected page for all printers and
   scanners, the server's services and its updates.
 - **Tailscale** is installed. After `tailscale up` the same server is
@@ -91,12 +94,43 @@ into the Proxmox host into a network one:
 |---|---|
 | Printers | Add, remove, pause, share or stop sharing, set the default, print a test page, cancel waiting jobs. |
 | Scanners | Lists the scanners; opens AirSane's scan page (port 8090). |
+| Raven Compact | Appears when that scanner is connected: test scan and calibration. |
 | USB devices | What the host passes in, and whether the container may use each device. "Rescan devices" after plugging something in. |
 | Services | State, last log lines and a restart button for each. |
 | Updates | The installed version, whether a newer one exists, and "Install update". |
 | Admin password | Changes the password of this page and of CUPS's own pages (user `admin`, port 631), which still work for anything this page doesn't cover. |
 
 Lost the password: `pct exec <ctid> -- printserver-admin reset-password`.
+
+## Raven Compact scanner
+
+The Raven Compact (shown by `lsusb` as `0638:3200 Avision, Inc. Compact_WiFi`)
+works **over USB with its own Wi-Fi switched off**. The server carries a
+rebuilt scanner driver for it (see `deploy/raven/`), so once it is plugged
+in it is shared on the network like any other scanner.
+
+1. On the Proxmox host, run (or re-run) `sh /root/pve-printserver-setup.sh <ctid>`
+   from this release: it opens the scanner to the container and stops the
+   host's printer driver from holding it. Unplug the scanner and plug it in
+   again.
+2. On the admin page press "Rescan devices". A **Raven Compact** section
+   appears, and "Test scan" shows what a scan looks like now.
+3. **Calibrate it** in that section. The scanner reads darker and pinker
+   toward the edges and puts coloured fringes around black text, and it has
+   no calibration of its own, so the driver corrects scans with two
+   profiles the page makes:
+
+   | Calibration | You feed | Fixes |
+   |---|---|---|
+   | Brightness and colour balance | one clean, plain white sheet, four times | dark or pink edges, a colour tint |
+   | Colour fringes | one page of black text or lines, once per resolution | coloured edges on text |
+
+   Each scan is one press of a button, because the scanner takes one sheet
+   at a time. The page refuses a sheet that is not blank, or a text page
+   with too little on it, and the corrections then apply to every scan.
+
+Scanning over the scanner's Wi-Fi does not work: its network side speaks a
+format nobody has documented.
 
 ## Updates
 
@@ -108,7 +142,8 @@ installed when you press "Install update", or run
 pct exec <ctid> -- printserver-update install
 ```
 
-An update replaces the admin page, the scripts and the service files. It
+An update replaces the admin page, the scripts, the service files and the
+Raven Compact scanner driver. It
 does not touch your printers, and it does not update Debian's packages
 (CUPS, Tailscale): for those, `apt update && apt upgrade` in the container.
 
@@ -152,6 +187,7 @@ The admin page's "USB devices" and "Services" sections first, or
 | The printer is listed by `lsusb` but not under "Printers CUPS can add" | On the host, the kernel's own printer driver may be holding it: `echo blacklist usblp > /etc/modprobe.d/no-usblp.conf && rmmod usblp`, then replug. |
 | Plugged in after the container started and nothing changed | "Rescan devices" on the admin page (a container gets no plug-in events). |
 | A service isn't `active` | `pct exec <ctid> -- journalctl -u <service> -n 50`. A `226/NAMESPACE` error means nesting is off (step 2). |
+| The container won't start: "Failed to run autodev hooks" | It has a Proxmox Device Passthrough entry for the same USB device. Remove it (`pct set <ctid> --delete dev0`); the setup script passes every USB device in already. |
 | Console goes back to `login:` | The root password is the one typed in Create CT; `pct enter <ctid>` then `passwd` sets one. |
 
 ## Building it yourself

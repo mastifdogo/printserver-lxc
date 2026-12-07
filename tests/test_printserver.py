@@ -206,5 +206,99 @@ class Updater(unittest.TestCase):
             update.check("o/r", None)
 
 
+
+import printserver_raven as raven  # noqa: E402
+
+
+class Raven(unittest.TestCase):
+    """Calibration from start to finish, with a pretend scanner."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        raven.STATE, raven.SHARE, raven.SANE_D = d + "/state", d + "/share", d + "/sane.d"
+        raven.WORK = raven.STATE + "/raven"
+        raven.TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "deploy", "raven")
+        for p in (raven.STATE, raven.SHARE, raven.SANE_D, d + "/bin"):
+            os.makedirs(p)
+        with open(raven.SHARE + "/raven-backend", "w") as f:
+            f.write("SANE 1.3.1, raven-driver test\n")
+        os.symlink(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake-scanimage"), d + "/bin/scanimage")
+        self.old_path, self.old_connected = os.environ["PATH"], raven.connected
+        os.environ["PATH"] = d + "/bin:" + self.old_path
+        raven.connected = lambda: True
+        os.environ.pop("FAKE_PAGE", None)
+
+    def tearDown(self):
+        os.environ["PATH"] = self.old_path
+        os.environ.pop("FAKE_PAGE", None)
+        raven.connected = self.old_connected
+        self.tmp.cleanup()
+
+    def test_brightness_calibration(self):
+        self.assertEqual(raven.status()["flat_next"], "warmup")
+        with self.assertRaisesRegex(raven.RavenError, "not the next step"):
+            raven.flat_step("gray")
+        for step in raven.FLAT_STEPS[:-1]:
+            self.assertEqual(raven.flat_step(step), {"finished": False})
+        self.assertEqual(raven.status()["flat_done"], raven.FLAT_STEPS[:-1])
+        self.assertIsNone(raven.status()["flatfield"])
+        result = raven.flat_step("gray")
+        self.assertTrue(result["finished"])
+        self.assertIn("Largest correction", result["report"])
+        with open(raven.flat_file()) as f:
+            rows = [line.split() for line in f if not line.startswith("#")]
+        self.assertEqual(len(rows), int(8.5 * raven.FLAT_DPI))
+        self.assertGreater(float(rows[0][1]), 1.3)            # the dark end is lifted
+        self.assertLess(float(rows[len(rows) // 2][1]), 1.1)  # the middle is left alone
+        s = raven.status()
+        self.assertTrue(s["flatfield"])
+        self.assertEqual(s["flat_done"], [])                  # the scans are gone
+        self.assertEqual(os.listdir(raven.WORK), [])
+
+    def test_a_page_with_text_is_not_a_blank_sheet(self):
+        os.environ["FAKE_PAGE"] = "text"
+        with self.assertRaisesRegex(raven.RavenError, "not blank"):
+            raven.flat_step("warmup")
+        self.assertEqual(raven.status()["flat_done"], [])
+
+    def test_fringe_calibration(self):
+        os.environ["FAKE_PAGE"] = "text"
+        result = raven.fringe_step(150)
+        self.assertIn("Saved 150 dpi", result["report"])
+        self.assertEqual([e["dpi"] for e in raven.status()["fringe"]], [150.0])
+        raven.reset("fringe")
+        self.assertEqual(raven.status()["fringe"], [])
+        with self.assertRaises(raven.RavenError):
+            raven.fringe_step(1200)
+
+    def test_blank_sheet_cannot_calibrate_fringes(self):
+        with self.assertRaisesRegex(raven.RavenError, "too few edges"):
+            raven.fringe_step(150)
+        self.assertEqual(raven.status()["fringe"], [])
+
+    def test_failures_are_explained(self):
+        os.environ["FAKE_PAGE"] = "fail"
+        with self.assertRaisesRegex(raven.RavenError, "Wi-Fi off"):
+            raven.flat_step("warmup")
+        raven.connected = lambda: False
+        with self.assertRaisesRegex(raven.RavenError, "not connected"):
+            raven.preview()
+        os.remove(raven.SHARE + "/raven-backend")
+        with self.assertRaisesRegex(raven.RavenError, "no Raven driver"):
+            raven.preview()
+
+    def test_preview_is_a_png(self):
+        raven.preview()
+        with open(raven.WORK + "/preview.png", "rb") as f:
+            data = f.read()
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+        self.assertEqual((width, height), (850, 400))
+        import zlib
+        raw = zlib.decompress(data[data.index(b"IDAT") + 4:data.index(b"IEND") - 8])
+        self.assertEqual(len(raw), height * (1 + width * 3))
+
+
 if __name__ == "__main__":
     unittest.main()

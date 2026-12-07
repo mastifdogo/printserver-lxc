@@ -48,4 +48,9 @@ form.row label { flex: 1 1 200px; margin: 0; }
 .tag.good { background: var(--good-bg); color: var(--good); border-color: transparent; }
 .tag.bad { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
 .tag.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+#raven-image { max-width: 100%; border: 1px solid var(--line); border-radius: 8px; }
+.steps { margin: 6px 0; padding: 0; list-style: none; }
+.steps li { padding: 2px 0; color: var(--muted); }
+.steps li.done { color: var(--good); }
+.steps li.next { color: var(--text); font-weight: 600; }
 #add-panel { border-top: 1px solid var(--line); margin-top: 10px; }

@@ -183,6 +183,13 @@ in_root cupsd -t >/dev/null 2>&1 || { echo "cupsd rejects deploy/files/cupsd.con
 grep -Eq '^[[:space:]]*interface[[:space:]]*= all' "\$root/etc/ipp-usb/ipp-usb.conf" ||
 	{ echo "could not set 'interface = all' in ipp-usb.conf" >&2; exit 1; }
 in_root systemctl enable ${UNITS[*]} >/dev/null 2>&1
+# The Raven Compact backend travels in the release when the workflow built it.
+if [ -e "$stage/deploy/raven/prebuilt/version" ]; then
+	need usr/local/share/$APP/raven-backend
+	in_root sh -c 'grep -qa "raven: " "\$(readlink -f /usr/lib/*/sane/libsane-avision.so.1)"' ||
+		{ echo "the Raven Compact backend is not in place" >&2; exit 1; }
+	in_root dpkg-divert --list | grep -q libsane-avision || { echo "the avision backend is not diverted" >&2; exit 1; }
+fi
 for u in printserver-firstboot.service printserver-admin.service printserver-update-check.timer ipp-usb-standalone.service; do
 	in_root systemctl is-enabled "\$u" >/dev/null || { echo "\$u is not enabled in the image" >&2; exit 1; }
 done

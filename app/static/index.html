@@ -60,6 +60,22 @@
     <div id="scanners"><p class="hint">Scanners are shared by themselves; nothing needs adding. "Look for scanners" shows what the server sees.</p></div>
   </section>
 
+  <section class="card" id="raven-card" hidden>
+    <div class="head">
+      <h2>Raven Compact</h2>
+      <button id="raven-preview">Test scan</button>
+    </div>
+    <div id="raven-status"></div>
+    <h3>Brightness and colour balance</h3>
+    <p class="hint">Fixes dark or pink edges and a colour tint. Needs one clean, plain white sheet that covers the full width, fed four times.</p>
+    <div id="raven-flat"></div>
+    <h3>Colour fringes</h3>
+    <p class="hint">Fixes coloured edges around black text. Needs one black-and-white page with plenty of text or lines, fed once per resolution.</p>
+    <div id="raven-fringe"></div>
+    <pre id="raven-report" hidden></pre>
+    <p><img id="raven-image" alt="The last test scan" hidden></p>
+  </section>
+
   <section class="card">
     <div class="head">
       <h2>USB devices</h2>
