@@ -54,3 +54,7 @@ form.row label { flex: 1 1 200px; margin: 0; }
 .steps li.done { color: var(--good); }
 .steps li.next { color: var(--text); font-weight: 600; }
 #add-panel { border-top: 1px solid var(--line); margin-top: 10px; }
+.ledger { margin-bottom: 8px; }
+.ledger .actions { align-items: center; margin-top: 4px; }
+.ledger .actions small { display: inline-block; width: 7.5em; }
+.ledger code { overflow-wrap: anywhere; user-select: all; }

@@ -54,6 +54,26 @@ class Parsing(unittest.TestCase):
         self.assertEqual(admin.parse_scanimage("genesys:libusb:001:004\tCanon\tLiDE 220\tflatbed scanner\n\n"),
                          [{"device": "genesys:libusb:001:004", "vendor": "Canon", "model": "LiDE 220", "kind": "flatbed scanner"}])
 
+    def test_ledger_scanner_addresses(self):
+        text = "\n".join([
+            "+;eth0;IPv4;Canon\\032LiDE\\032220;_uscan._tcp;local",
+            '=;eth0;IPv4;Canon\\032LiDE\\032220;_uscan._tcp;local;printserver.local;192.168.1.50;8090;"rs=eSCL" "ty=Canon LiDE 220" "uuid=1"',
+            '=;eth0;IPv6;Canon\\032LiDE\\032220;_uscan._tcp;local;printserver.local;fe80::1;8090;"rs=eSCL" "ty=Canon LiDE 220"',
+            '=;tailscale0;IPv4;Canon\\032LiDE\\032220;_uscan._tcp;local;printserver.local;100.101.1.2;8090;"rs=eSCL" "ty=Canon LiDE 220"',
+            '=;eth0;IPv4;Epson\\032GT\\059 2;_uscan._tcp;local;printserver.local;192.168.1.50;8090;"ty=Epson GT" "rs=eSCL/1b2c-uuid" "note=x"',
+            '=;eth0;IPv4;HP\\032Tank\\032\\040USB\\041;_uscan._tcp;local;printserver.local;192.168.1.50;60000;"rs=eSCL" "txtvers=1"',
+            '=;eth0;IPv4;HP\\032Tank\\032\\040USB\\041;_uscans._tcp;local;printserver.local;192.168.1.50;60000;"rs=eSCL"',
+            '=;eth0;IPv4;Office\\032MFP;_uscan._tcp;local;mfp.local;192.168.1.77;80;"rs=eSCL" "ty=Office MFP"',
+        ])
+        got = admin.parse_avahi_uscan(text, {"192.168.1.50", "100.101.1.2"}, ["100.101.1.2", "fd7a::1"])
+        self.assertEqual(got, [
+            {"name": "Canon LiDE 220", "url": "http://192.168.1.50:8090/eSCL", "tailscale": "http://100.101.1.2:8090/eSCL"},
+            {"name": "Epson GT", "url": "http://192.168.1.50:8090/eSCL/1b2c-uuid", "tailscale": "http://100.101.1.2:8090/eSCL/1b2c-uuid"},
+            {"name": "HP Tank (USB)", "url": "http://192.168.1.50:60000/eSCL", "tailscale": "http://100.101.1.2:60000/eSCL"},
+        ])
+        self.assertEqual(admin.parse_avahi_uscan(text, {"192.168.1.50"})[0]["tailscale"], "")
+        self.assertEqual(admin.parse_avahi_uscan("", {"192.168.1.50"}), [])
+
     def test_names_and_addresses(self):
         for bad in ("", "-x", "a b", "a/b", "a;rm", "x" * 64):
             with self.assertRaises(admin.Refused):

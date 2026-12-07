@@ -206,6 +206,49 @@ def parse_scanimage(text):
     return out
 
 
+# avahi-browse -p: "=;iface;proto;name;type;domain;host;address;port;"txt" "txt"". The name may
+# hold ";", so the line is anchored on the service type that follows it.
+AVAHI_RE = re.compile(r'^=;([^;]*);(IPv4|IPv6);(.*);(_uscans?\._tcp);([^;]*);([^;]*);([^;]*);(\d+);(.*)$')
+
+
+def avahi_unescape(text):
+    text = re.sub(r"\\(\d{3})", lambda m: chr(int(m.group(1))), text)
+    return re.sub(r"\\(.)", r"\1", text)
+
+
+def parse_avahi_uscan(text, own, tailscale_ips=()):
+    """AirScan (eSCL) scanners this server announces → [{name, url, tailscale}]: the address to
+    enter in Ledger's Auto sort → Scan tab (or any eSCL client). Only plain http over IPv4, on
+    one of this server's own addresses (`own`); `tailscale_ips` gives the same scanner's
+    address on the tailnet."""
+    out, seen = [], set()
+    ts4 = next((a for a in tailscale_ips if re.match(r"^\d+\.\d+\.\d+\.\d+$", a)), "")
+    for line in text.splitlines():
+        m = AVAHI_RE.match(line)
+        if not m or m.group(2) != "IPv4" or m.group(4) != "_uscan._tcp" or m.group(7) not in own \
+                or m.group(7) in tailscale_ips:
+            continue
+        txt = dict(t.split("=", 1) for t in re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(9)) if "=" in t)
+        rs = txt.get("rs", "eSCL").strip("/") or "eSCL"
+        name = avahi_unescape(txt.get("ty") or m.group(3))
+        key = (m.group(8), rs)
+        if key in seen:
+            continue
+        seen.add(key)
+        url = "http://%s:%s/%s" % (m.group(7), m.group(8), rs)
+        out.append({"name": name, "url": url,
+                    "tailscale": "http://%s:%s/%s" % (ts4, m.group(8), rs) if ts4 else ""})
+    return out
+
+
+def ledger_scanners():
+    code, text, _ = run(["avahi-browse", "-r", "-t", "-p", "-k", "_uscan._tcp"], timeout=15)
+    if code != 0:
+        return []
+    ts = tailscale()
+    return parse_avahi_uscan(text, set(addresses()), ts.get("addresses") or [])
+
+
 def printers():
     code, text, _ = run(["lpstat", "-v"])
     uris = parse_lpstat_v(text) if code == 0 else {}
@@ -512,7 +555,8 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/api/scanners":
                 code, text, _ = run(["scanimage", "-f", "%d\t%v\t%m\t%t%n"], timeout=60)
                 self.send_json({"scanners": parse_scanimage(text),
-                                "driverless": run(["ipp-usb", "status"], timeout=10)[1].strip()})
+                                "driverless": run(["ipp-usb", "status"], timeout=10)[1].strip(),
+                                "ledger": ledger_scanners()})
             elif url.path == "/api/drivers":
                 self.send_json({"drivers": drivers((q.get("q") or [""])[0])})
             elif url.path == "/api/raven/preview.png":
