@@ -11,6 +11,8 @@ into the Proxmox host into a network one:
 - **Modern devices** (IPP-over-USB, i.e. most printers sold as "AirPrint")
   are put on the network directly by ipp-usb, printing and scanning, with
   nothing to configure.
+- **Admin page**: one password-protected page for all printers and
+  scanners, the server's services and its updates.
 - **Tailscale** is installed. After `tailscale up` the same server is
   reachable from your tailnet.
 
@@ -60,19 +62,61 @@ into the Proxmox host into a network one:
 
    It lists the USB devices, the printers CUPS can add, and the scanners.
 
-5. **Add the printer.** Open `https://<container address>:631/` (the browser
-   warns about the certificate the container made for itself) →
-   Administration → Add Printer. The login is `admin` and the password in
-   `/root/printserver-admin-password` (`pct exec <ctid> -- cat /root/printserver-admin-password`).
-   Pick the USB printer, keep "Share This Printer" ticked, and choose its
-   driver. The printer then appears on phones and computers on the network.
+5. **Open the admin page**: `https://<container address>/` (the browser
+   warns about the certificate the container made for itself). The password
+   is in `/root/printserver-admin-password`:
 
-   If `printserver-status` shows the device under "ipp-usb" or as
-   `ipp://…localhost:60000`, it is a driverless device and is already on
-   the network: you can skip this step.
+   ```sh
+   pct exec <ctid> -- cat /root/printserver-admin-password
+   ```
 
-6. **Scanner.** Nothing to set up. It appears as a network scanner on the
-   LAN, and `http://<container address>:8090/` scans from a browser.
+   Change it at the bottom of the page; the file is then removed.
+
+6. **Add the printer.** Printers → Add a printer lists what the server sees.
+   Press Add next to one, pick its driver (type the make or model to
+   search) and keep "Share on the network" ticked. It then appears on phones
+   and computers on the network. Repeat for each printer; network printers
+   can be added by address.
+
+   A device tagged "driverless" (most printers sold as AirPrint) is already
+   on the network by itself, printing and scanning, and needs no adding.
+
+7. **Scanners.** Nothing to set up: every scanner the server sees is shared
+   as a network scanner, and "Open the scan page" scans from a browser.
+   "Look for scanners" shows which ones the server sees.
+
+## The admin page
+
+| Section | What it does |
+|---|---|
+| Printers | Add, remove, pause, share or stop sharing, set the default, print a test page, cancel waiting jobs. |
+| Scanners | Lists the scanners; opens AirSane's scan page (port 8090). |
+| USB devices | What the host passes in, and whether the container may use each device. "Rescan devices" after plugging something in. |
+| Services | State, last log lines and a restart button for each. |
+| Updates | The installed version, whether a newer one exists, and "Install update". |
+| Admin password | Changes the password of this page and of CUPS's own pages (user `admin`, port 631), which still work for anything this page doesn't cover. |
+
+Lost the password: `pct exec <ctid> -- printserver-admin reset-password`.
+
+## Updates
+
+The server asks GitHub once a day whether a newer release exists and shows
+it on the admin page. **Nothing is installed by itself**: an update is
+installed when you press "Install update", or run
+
+```sh
+pct exec <ctid> -- printserver-update install
+```
+
+An update replaces the admin page, the scripts and the service files. It
+does not touch your printers, and it does not update Debian's packages
+(CUPS, Tailscale): for those, `apt update && apt upgrade` in the container.
+
+A container made from v0.0.0 has no admin page or updater; the release
+notes have the one command that adds them.
+
+If the check says GitHub's request limit is used up, wait an hour, or put a
+GitHub token in `/etc/printserver/printserver.env` (`GITHUB_TOKEN=...`).
 
 ## Tailscale
 
@@ -84,8 +128,8 @@ tailscale up
 
 and open the link it prints. Then, from any device on your tailnet:
 
-- printers: `https://printserver.<your-tailnet>.ts.net:631/`; add one on a
-  computer as `ipp://printserver.<your-tailnet>.ts.net:631/printers/<queue name>`
+- admin page: `https://printserver.<your-tailnet>.ts.net/`
+- printers: add one on a computer as `ipp://printserver.<your-tailnet>.ts.net:631/printers/<queue name>`
 - scanner: `http://printserver.<your-tailnet>.ts.net:8090/`
 
 Automatic discovery (Bonjour/mDNS) does not cross a tailnet: devices on the
@@ -98,14 +142,15 @@ If `tailscale up` says the service isn't running, the host hasn't passed in
 
 ## When something doesn't show up
 
-`pct exec <ctid> -- printserver-status` first. Then:
+The admin page's "USB devices" and "Services" sections first, or
+`pct exec <ctid> -- printserver-status`. Then:
 
 | You see | Do |
 |---|---|
 | "/dev/bus/usb is missing" | Step 3, then `pct reboot <ctid>`. |
 | "… is not writable here" | The host's udev rule didn't match the device. Re-run the setup script with the device's vendor id, then unplug and replug it. |
 | The printer is listed by `lsusb` but not under "Printers CUPS can add" | On the host, the kernel's own printer driver may be holding it: `echo blacklist usblp > /etc/modprobe.d/no-usblp.conf && rmmod usblp`, then replug. |
-| Plugged in after the container started and nothing changed | `pct exec <ctid> -- systemctl restart ipp-usb-standalone airsaned cups` (a container gets no plug-in events). |
+| Plugged in after the container started and nothing changed | "Rescan devices" on the admin page (a container gets no plug-in events). |
 | A service isn't `active` | `pct exec <ctid> -- journalctl -u <service> -n 50`. A `226/NAMESPACE` error means nesting is off (step 2). |
 | Console goes back to `login:` | The root password is the one typed in Create CT; `pct enter <ctid>` then `passwd` sets one. |
 
@@ -113,7 +158,9 @@ If `tailscale up` says the service isn't running, the host hasn't passed in
 
 ```sh
 apt install mmdebstrap zstd git curl
-sudo deploy/lxc-template/build-lxc-template.sh --version v1.0.0
+make test
+make release VERSION=v1.0.0
+sudo deploy/lxc-template/build-lxc-template.sh --release dist/printserver-v1.0.0.tar.gz
 python3 deploy/lxc-template/check-template.py dist/debian-13-printserver_v1.0.0_amd64.tar.zst
 ```
 
@@ -123,3 +170,9 @@ Run workflow → a tag such as `v1.0.1`.
 The container holds nothing worth backing up except the printer queues in
 `/etc/cups`; SSH keys, the TLS key and the admin password are made by each
 container at its first boot.
+
+The admin page (`app/`) is Python's standard library and plain JavaScript,
+with nothing to install or build. It runs as root inside the container,
+because adding printers, restarting services and installing updates need
+that; it is meant for a home or office network and a tailnet, not the
+open internet.

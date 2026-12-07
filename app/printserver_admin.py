@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""The print server's admin page: printers, scanners, USB devices, services
+and updates, behind one password. Python's standard library only.
+
+  printserver-admin serve            run the web server (the systemd unit does)
+  printserver-admin set-password     read a new admin password from stdin
+  printserver-admin reset-password   make a new random password and print it
+
+Every program is started with an argument list, never through a shell, and
+names that come from the browser are checked against patterns first.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+ETC = os.environ.get("PRINTSERVER_ETC", "/etc/printserver")
+STATE = os.environ.get("PRINTSERVER_STATE", "/var/lib/printserver")
+SHARE = os.environ.get("PRINTSERVER_SHARE", "/usr/local/share/printserver")
+HASH_FILE = os.path.join(ETC, "admin.hash")
+PW_FILE = "/root/printserver-admin-password"
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+CERT = "/etc/ssl/certs/ssl-cert-snakeoil.pem"
+KEY = "/etc/ssl/private/ssl-cert-snakeoil.key"
+ADMIN_USER = "admin"
+
+SERVICES = ["cups", "avahi-daemon", "airsaned", "ipp-usb-standalone", "tailscaled", "ssh"]
+RESCAN = ["ipp-usb-standalone", "airsaned", "cups"]
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+URI_RE = re.compile(r"^[a-z][a-z0-9+.-]*:/[!-~]+$")
+MODEL_RE = re.compile(r"^[!-~]{1,400}$")
+SESSION_HOURS = 12
+C_ENV = dict(os.environ, LC_ALL="C", LANG="C")
+
+
+def run(args, timeout=30, stdin=None):
+    """Runs a program; returns (exit status, stdout, stderr). Never raises."""
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, input=stdin, env=C_ENV)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", "%s is not installed" % args[0]
+    except subprocess.TimeoutExpired:
+        return 124, "", "%s did not answer in %d seconds" % (args[0], timeout)
+
+
+# --- the admin password -----------------------------------------------------------
+
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    return "scrypt$%s$%s" % (base64.b64encode(salt).decode(), base64.b64encode(digest).decode())
+
+
+def check_password(password, stored):
+    try:
+        kind, salt, _ = stored.strip().split("$")
+        if kind != "scrypt":
+            return False
+        return hmac.compare_digest(hash_password(password, base64.b64decode(salt)), stored.strip())
+    except (ValueError, TypeError):
+        return False
+
+
+def stored_hash():
+    try:
+        with open(HASH_FILE) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def set_password(password, keep_file=False):
+    """The page's password, and the same one for CUPS's own pages."""
+    if len(password) < 8:
+        raise ValueError("the password needs at least 8 characters")
+    if "\n" in password or ":" in password:
+        raise ValueError("the password can't contain a colon or a line break")
+    os.makedirs(ETC, mode=0o755, exist_ok=True)
+    tmp = HASH_FILE + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(hash_password(password) + "\n")
+    os.replace(tmp, HASH_FILE)
+    code, _, err = run(["chpasswd"], stdin="%s:%s\n" % (ADMIN_USER, password))
+    if not keep_file:
+        try:
+            os.remove(PW_FILE)
+        except OSError:
+            pass
+    return code == 0, err.strip()
+
+
+def reset_password():
+    password = secrets.token_urlsafe(12)
+    set_password(password, keep_file=True)
+    fd = os.open(PW_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(password + "\n")
+    return password
+
+
+# --- reading what CUPS, SANE and the system say -----------------------------------
+
+def parse_lpstat_v(text):
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"device for (\S+): (.+)$", line)
+        if m:
+            out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def parse_lpstat_p(text):
+    """{name: {"state": idle|printing|paused, "detail": str}}"""
+    out, current = {}, None
+    for line in text.splitlines():
+        m = re.match(r"printer (\S+) (.*)$", line)
+        if m:
+            name, rest = m.groups()
+            if rest.startswith("disabled"):
+                state = "paused"
+            elif rest.startswith("now printing"):
+                state = "printing"
+            else:
+                state = "idle"
+            current = out[name] = {"state": state, "detail": ""}
+        elif current is not None and line.startswith(("\t", " ")) and line.strip():
+            current["detail"] = (current["detail"] + " " + line.strip()).strip()
+    return out
+
+
+def parse_lpstat_o(text):
+    """Number of waiting jobs per queue (a job id is <queue>-<number>)."""
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"(\S+)-\d+\s", line)
+        if m:
+            out[m.group(1)] = out.get(m.group(1), 0) + 1
+    return out
+
+
+def parse_options(text):
+    """lpoptions output: key=value pairs, values may be quoted."""
+    out = {}
+    for m in re.finditer(r"([A-Za-z0-9_.-]+)=(?:'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\"|(\S*))", text):
+        value = m.group(2) if m.group(2) is not None else m.group(3) if m.group(3) is not None else m.group(4)
+        out[m.group(1)] = re.sub(r"\\(.)", r"\1", value)
+    return out
+
+
+def parse_lpinfo_devices(text):
+    devices, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"\s*(Device: )?([a-z-]+) = (.*)$", line)
+        if not m:
+            continue
+        if m.group(1):
+            cur = {}
+            devices.append(cur)
+        if cur is not None:
+            cur[m.group(2)] = m.group(3).strip()
+    out = []
+    for d in devices:
+        uri = d.get("uri", "")
+        if "://" not in uri or uri.startswith(("cups-brf", "cups-pdf")):
+            continue  # a bare scheme ("socket", "lpd") is a kind of connection, not a device
+        out.append({
+            "uri": uri,
+            "kind": d.get("class", ""),
+            "info": d.get("info", "") or d.get("make-and-model", "") or uri,
+            "model": "" if d.get("make-and-model", "") == "Unknown" else d.get("make-and-model", ""),
+            "driverless": uri.startswith(("ipp://", "ipps://")) or "._ipp" in uri,
+        })
+    return out
+
+
+def parse_lpinfo_models(text):
+    out = []
+    for line in text.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            out.append((parts[0], parts[1].strip()))
+    return out
+
+
+def parse_scanimage(text):
+    out = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 4 and parts[0]:
+            out.append({"device": parts[0], "vendor": parts[1], "model": parts[2], "kind": parts[3]})
+    return out
+
+
+def printers():
+    code, text, _ = run(["lpstat", "-v"])
+    uris = parse_lpstat_v(text) if code == 0 else {}
+    states = parse_lpstat_p(run(["lpstat", "-p"])[1])
+    jobs = parse_lpstat_o(run(["lpstat", "-o"])[1])
+    m = re.search(r"destination: (\S+)", run(["lpstat", "-d"])[1])
+    default = m.group(1) if m else ""
+    out = []
+    for name in sorted(uris):
+        opts = parse_options(run(["lpoptions", "-p", name])[1])
+        st = states.get(name, {"state": "idle", "detail": ""})
+        out.append({
+            "name": name,
+            "uri": uris[name],
+            "state": st["state"],
+            "detail": st["detail"],
+            "jobs": jobs.get(name, 0),
+            "default": name == default,
+            "shared": opts.get("printer-is-shared", "true") == "true",
+            "description": opts.get("printer-info", ""),
+            "location": opts.get("printer-location", ""),
+            "model": opts.get("printer-make-and-model", ""),
+        })
+    return out
+
+
+_models_lock = threading.Lock()
+_models = None
+
+
+def drivers(query):
+    global _models
+    with _models_lock:
+        if _models is None:
+            code, text, _ = run(["lpinfo", "-m"], timeout=120)
+            if code != 0:
+                return []
+            _models = parse_lpinfo_models(text)
+        models = _models
+    words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+    if not words:
+        return []
+    hits = [(n, d) for n, d in models if all(w in d.lower() for w in words)]
+    return [{"name": n, "label": d} for n, d in hits[:60]]
+
+
+def usb_devices():
+    code, text, _ = run(["lsusb"])
+    out = []
+    if not os.path.isdir("/dev/bus/usb"):
+        return {"passed_in": False, "devices": out}
+    for line in text.splitlines():
+        m = re.match(r"Bus (\d+) Device (\d+): ID ([0-9a-f]{4}):([0-9a-f]{4})\s*(.*)$", line)
+        if not m:
+            continue
+        bus, dev, vendor, product, label = m.groups()
+        if vendor == "1d6b":
+            continue  # the computer's own USB hubs
+        node = "/dev/bus/usb/%s/%s" % (bus, dev)
+        out.append({"id": vendor + ":" + product, "vendor": vendor, "label": label or "(no name)",
+                    "usable": os.access(node, os.W_OK) and _can_open(node)})
+    return {"passed_in": True, "devices": out}
+
+
+def _can_open(node):
+    try:
+        os.close(os.open(node, os.O_RDWR))
+        return True
+    except OSError:
+        return False
+
+
+def services():
+    out = []
+    for unit in SERVICES:
+        out.append({"unit": unit, "state": run(["systemctl", "is-active", unit])[1].strip() or "unknown"})
+    return out
+
+
+def tailscale():
+    if not os.path.exists("/dev/net/tun"):
+        return {"state": "no-device"}
+    code, text, _ = run(["tailscale", "status", "--json"], timeout=10)
+    if code != 0:
+        return {"state": "stopped"}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {"state": "stopped"}
+    me = data.get("Self") or {}
+    return {"state": data.get("BackendState", ""), "name": (me.get("DNSName") or "").rstrip("."),
+            "addresses": me.get("TailscaleIPs") or []}
+
+
+def addresses():
+    code, text, _ = run(["hostname", "-I"])
+    return text.split() if code == 0 else []
+
+
+def read_text(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def update_status():
+    try:
+        with open(os.path.join(STATE, "update-status.json")) as f:
+            status = json.load(f)
+    except (OSError, ValueError):
+        status = {}
+    status["installed"] = read_text(os.path.join(SHARE, "version"), "unknown")
+    status["running"] = run(["systemctl", "is-active", "printserver-update.service"])[1].strip() == "activating"
+    return status
+
+
+def state():
+    return {
+        "hostname": socket.gethostname(),
+        "addresses": addresses(),
+        "printers": printers(),
+        "usb": usb_devices(),
+        "services": services(),
+        "tailscale": tailscale(),
+        "update": update_status(),
+        "password_file": os.path.exists(PW_FILE),
+    }
+
+
+# --- changing things --------------------------------------------------------------
+
+class Refused(Exception):
+    pass
+
+
+def must(code_out_err, what):
+    code, out, err = code_out_err
+    if code != 0:
+        raise Refused("%s: %s" % (what, (err or out).strip() or "exit status %d" % code))
+
+
+def checked_name(name):
+    if not NAME_RE.match(name or ""):
+        raise Refused("A printer's name is up to 63 letters, digits, '-', '_' or '.', with no spaces.")
+    return name
+
+
+def add_printer(body):
+    name = checked_name(body.get("name", ""))
+    uri = (body.get("uri") or "").strip()
+    model = (body.get("model") or "").strip()
+    if not URI_RE.match(uri):
+        raise Refused("That is not a printer address (it looks like usb://…, ipp://…, socket://…).")
+    if not MODEL_RE.match(model):
+        raise Refused("Choose a driver.")
+    args = ["lpadmin", "-p", name, "-E", "-v", uri, "-m", model,
+            "-o", "printer-is-shared=%s" % ("true" if body.get("shared", True) else "false")]
+    for flag, key in (("-D", "description"), ("-L", "location")):
+        value = " ".join(str(body.get(key) or "").split())[:120]
+        if value:
+            args += [flag, value]
+    must(run(args, timeout=90), "CUPS could not add the printer")
+
+
+def test_page_file():
+    for path in ("/usr/share/cups/data/default-testpage.pdf", "/usr/share/cups/data/testprint"):
+        if os.path.exists(path):
+            return path
+    raise Refused("This system has no test page file.")
+
+
+def printer_action(name, action):
+    name = checked_name(name)
+    if action == "delete":
+        must(run(["lpadmin", "-x", name]), "CUPS could not remove the printer")
+    elif action == "default":
+        must(run(["lpadmin", "-d", name]), "CUPS could not set the default")
+    elif action == "pause":
+        must(run(["cupsdisable", name]), "CUPS could not pause the printer")
+    elif action == "resume":
+        must(run(["cupsenable", name]), "CUPS could not resume the printer")
+        must(run(["cupsaccept", name]), "CUPS could not resume the printer")
+    elif action in ("share", "unshare"):
+        must(run(["lpadmin", "-p", name, "-o", "printer-is-shared=%s" % ("true" if action == "share" else "false")]),
+             "CUPS could not change sharing")
+    elif action == "test":
+        must(run(["lp", "-d", name, "-t", "Test page", test_page_file()]), "The test page was not accepted")
+    elif action == "cancel":
+        must(run(["cancel", "-a", name]), "CUPS could not cancel the jobs")
+    else:
+        raise Refused("Unknown action.")
+
+
+def restart(units):
+    for unit in units:
+        if unit not in SERVICES:
+            raise Refused("Unknown service.")
+    must(run(["systemctl", "restart"] + list(units), timeout=90), "Restart failed")
+
+
+def logs(unit):
+    if unit not in SERVICES + ["printserver-update", "printserver-firstboot", "printserver-admin"]:
+        raise Refused("Unknown service.")
+    return run(["journalctl", "-u", unit, "-n", "80", "--no-pager", "-o", "short"], timeout=20)[1]
+
+
+# --- the web server ---------------------------------------------------------------
+
+class Sessions:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.tokens = {}
+        self.failures = []
+
+    def new(self):
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            now = time.time()
+            self.tokens = {t: e for t, e in self.tokens.items() if e > now}
+            self.tokens[token] = now + SESSION_HOURS * 3600
+        return token
+
+    def valid(self, token):
+        with self.lock:
+            return bool(token) and self.tokens.get(token, 0) > time.time()
+
+    def drop(self, token=None):
+        with self.lock:
+            if token is None:
+                self.tokens.clear()
+            else:
+                self.tokens.pop(token, None)
+
+    def too_many_failures(self):
+        with self.lock:
+            now = time.time()
+            self.failures = [t for t in self.failures if t > now - 300]
+            return len(self.failures) >= 10
+
+    def failed(self):
+        with self.lock:
+            self.failures.append(time.time())
+
+
+SESSIONS = Sessions()
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "printserver-admin"
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+    secure = False
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_body(self, status, body, ctype, extra=()):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_json(self, data, status=200, extra=()):
+        self.send_body(status, json.dumps(data).encode(), "application/json", extra)
+
+    def token(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "ps_session":
+                return v
+        return ""
+
+    def cookie(self, token, max_age):
+        return ("Set-Cookie", "ps_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s"
+                % (token, max_age, "; Secure" if self.secure else ""))
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if not url.path.startswith("/api/"):
+            return self.static(url.path)
+        if not SESSIONS.valid(self.token()):
+            return self.send_json({"error": "Log in first."}, 401)
+        q = parse_qs(url.query)
+        try:
+            if url.path == "/api/state":
+                self.send_json(state())
+            elif url.path == "/api/devices":
+                code, text, err = run(["lpinfo", "--timeout", "8", "-l", "-v"], timeout=60)
+                if code != 0:
+                    raise Refused("CUPS could not list devices: " + (err.strip() or "no answer"))
+                self.send_json({"devices": parse_lpinfo_devices(text)})
+            elif url.path == "/api/scanners":
+                code, text, _ = run(["scanimage", "-f", "%d\t%v\t%m\t%t%n"], timeout=60)
+                self.send_json({"scanners": parse_scanimage(text),
+                                "driverless": run(["ipp-usb", "status"], timeout=10)[1].strip()})
+            elif url.path == "/api/drivers":
+                self.send_json({"drivers": drivers((q.get("q") or [""])[0])})
+            elif url.path == "/api/logs":
+                self.send_json({"text": logs((q.get("unit") or [""])[0])})
+            else:
+                self.send_json({"error": "Not found."}, 404)
+        except Refused as e:
+            self.send_json({"error": str(e)}, 400)
+
+    do_HEAD = do_GET
+
+    def static(self, path):
+        name = "index.html" if path in ("/", "") else path.lstrip("/")
+        full = os.path.realpath(os.path.join(STATIC, name))
+        if not full.startswith(os.path.realpath(STATIC) + os.sep) or not os.path.isfile(full):
+            return self.send_body(404, b"Not found", "text/plain")
+        with open(full, "rb") as f:
+            self.send_body(200, f.read(), TYPES.get(os.path.splitext(full)[1], "application/octet-stream"))
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        # A page on another site must not be able to post here with the admin's cookie.
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != (self.headers.get("Host") or ""):
+            return self.send_json({"error": "Cross-site request refused."}, 403)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > 65536:
+            self.close_connection = True
+            return self.send_json({"error": "Request too large."}, 413)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            return self.send_json({"error": "Bad request."}, 400)
+
+        if url.path == "/api/login":
+            return self.login(body)
+        if not SESSIONS.valid(self.token()):
+            return self.send_json({"error": "Log in first."}, 401)
+        try:
+            self.send_json(self.change(url.path, body) or {"ok": True})
+        except Refused as e:
+            self.send_json({"error": str(e)}, 400)
+
+    def login(self, body):
+        if SESSIONS.too_many_failures():
+            return self.send_json({"error": "Too many wrong passwords. Wait five minutes."}, 429)
+        stored = stored_hash()
+        if not stored:
+            return self.send_json({"error": "No admin password is set. On the Proxmox host: "
+                                            "pct exec <ctid> -- printserver-admin reset-password"}, 503)
+        if not check_password(str(body.get("password") or ""), stored):
+            SESSIONS.failed()
+            time.sleep(1)
+            return self.send_json({"error": "Wrong password."}, 401)
+        self.send_json({"ok": True}, extra=[self.cookie(SESSIONS.new(), SESSION_HOURS * 3600)])
+
+    def change(self, path, body):
+        parts = path.strip("/").split("/")[1:]
+        if parts == ["logout"]:
+            SESSIONS.drop(self.token())
+        elif parts == ["password"]:
+            if not check_password(str(body.get("current") or ""), stored_hash()):
+                raise Refused("The current password is wrong.")
+            try:
+                ok, err = set_password(str(body.get("new") or ""))
+            except ValueError as e:
+                raise Refused(str(e)[0].upper() + str(e)[1:] + ".")
+            SESSIONS.drop()
+            if not ok:
+                raise Refused("The page's password changed, but CUPS's own login did not: " + err)
+        elif parts == ["printers"]:
+            add_printer(body)
+        elif len(parts) == 3 and parts[0] == "printers":
+            printer_action(parts[1], parts[2])
+        elif len(parts) == 3 and parts[0] == "services" and parts[2] == "restart":
+            restart([parts[1]])
+        elif parts == ["rescan"]:
+            restart(RESCAN)
+        elif parts == ["update", "check"]:
+            code, out, err = run(["printserver-update", "check"], timeout=90)
+            if code != 0:
+                raise Refused((err or out).strip().splitlines()[-1] if (err or out).strip() else "The check failed.")
+        elif parts == ["update", "install"]:
+            must(run(["systemctl", "start", "--no-block", "printserver-update.service"]), "Could not start the update")
+        else:
+            raise Refused("Not found.")
+
+
+class Redirect(BaseHTTPRequestHandler):
+    """Port 80 only sends browsers to the HTTPS page."""
+    timeout = 20
+    https_port = 443
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0] if not (self.headers.get("Host") or "").startswith("[") \
+            else (self.headers.get("Host") or "").split("]")[0] + "]"
+        if not re.match(r"^[A-Za-z0-9.\-\[\]:]+$", host or ""):
+            host = "localhost"
+        port = "" if self.https_port == 443 else ":%d" % self.https_port
+        self.send_response(301)
+        self.send_header("Location", "https://%s%s/" % (host, port))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_HEAD = do_POST = do_GET
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # A browser that hangs up mid-answer is not worth a traceback in the log.
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError, ssl.SSLError)):
+            super().handle_error(request, client_address)
+
+
+class Server6(Server):
+    """One socket for IPv4 and IPv6."""
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
+def listen(port, handler):
+    try:
+        return Server6(("::", port), handler)
+    except OSError:
+        return Server(("0.0.0.0", port), handler)  # a system with IPv6 turned off
+
+
+def serve():
+    https_port = int(os.environ.get("PRINTSERVER_HTTPS_PORT", "443"))
+    http_port = int(os.environ.get("PRINTSERVER_HTTP_PORT", "80"))
+    use_tls = os.environ.get("PRINTSERVER_NO_TLS") != "1" and os.path.exists(CERT) and os.path.exists(KEY)
+    if not use_tls:
+        print("no TLS certificate (or PRINTSERVER_NO_TLS=1): serving plain HTTP on port %d" % http_port, flush=True)
+        listen(http_port, Handler).serve_forever()
+        return
+    Handler.secure = True
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(CERT, KEY)
+    httpsd = listen(https_port, Handler)
+    # The handshake happens in the connection's own thread, so one stalled
+    # client can't hold up everyone else.
+    httpsd.socket = ctx.wrap_socket(httpsd.socket, server_side=True, do_handshake_on_connect=False)
+    Redirect.https_port = https_port
+    threading.Thread(target=listen(http_port, Redirect).serve_forever, daemon=True).start()
+    print("admin page on https port %d (http port %d redirects)" % (https_port, http_port), flush=True)
+    httpsd.serve_forever()
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "serve"
+    if cmd == "serve":
+        serve()
+    elif cmd == "set-password":
+        try:
+            ok, err = set_password(sys.stdin.readline().rstrip("\n"), keep_file="--keep-file" in argv)
+        except ValueError as e:
+            sys.exit("printserver-admin: %s" % e)
+        if not ok:
+            sys.exit("printserver-admin: the page's password is set, but chpasswd failed: %s" % err)
+    elif cmd == "reset-password":
+        print("New admin password: %s\n(also in %s; restart not needed)" % (reset_password(), PW_FILE))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

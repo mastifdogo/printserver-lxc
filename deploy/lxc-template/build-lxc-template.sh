@@ -5,7 +5,8 @@
 #
 # Run as root on Debian or Ubuntu, with network access:
 #   apt install mmdebstrap zstd git curl
-#   sudo deploy/lxc-template/build-lxc-template.sh --version v1.0.0
+#   make release VERSION=v1.0.0
+#   sudo deploy/lxc-template/build-lxc-template.sh --release dist/printserver-v1.0.0.tar.gz
 #
 # The template holds no secrets: SSH host keys, machine-id, TLS keys and the
 # admin password are made by each new container at first boot
@@ -17,7 +18,7 @@ APP=printserver
 PACKAGES=(
 	# a bootable container Proxmox can configure, with a console login
 	systemd-sysv dbus login passwd adduser iproute2 iputils-ping ifupdown isc-dhcp-client
-	openssh-server ca-certificates curl less nano procps tzdata usbutils
+	openssh-server ca-certificates curl less nano procps tzdata usbutils python3
 	# printing
 	cups cups-client cups-filters ipp-usb ssl-cert
 	printer-driver-gutenprint printer-driver-brlaser printer-driver-splix
@@ -33,26 +34,32 @@ PACKAGES=(
 BUILD_DEPS=(cmake make g++ libsane-dev libjpeg-dev libpng-dev libavahi-client-dev libusb-1.0-0-dev)
 AIRSANE_REPO=https://github.com/SimulPiscator/AirSane.git
 AIRSANE_REF=master
-UNITS=(printserver-firstboot.service cups.service avahi-daemon.service airsaned.service ipp-usb-standalone.service ssh.service)
+# The print server's own units are enabled by deploy/install.sh.
+UNITS=(cups.service avahi-daemon.service airsaned.service ssh.service)
 # Files that must exist in the finished image; the build fails if one is missing.
 REQUIRE=(
 	usr/bin/login sbin/init usr/sbin/sshd usr/sbin/cupsd usr/sbin/ipp-usb usr/sbin/avahi-daemon
 	usr/bin/scanimage usr/local/bin/airsaned usr/bin/tailscale usr/sbin/tailscaled
-	usr/local/sbin/printserver-firstboot usr/local/bin/printserver-status
-	etc/systemd/system/printserver-firstboot.service
+	usr/bin/python3 usr/local/sbin/printserver-firstboot usr/local/bin/printserver-status
+	usr/local/sbin/printserver-admin usr/local/sbin/printserver-update
+	usr/local/lib/printserver/printserver_admin.py usr/local/lib/printserver/static/index.html
+	etc/systemd/system/printserver-firstboot.service etc/systemd/system/printserver-admin.service
+	etc/systemd/system/printserver-update-check.timer usr/local/share/printserver/version
 )
 
 SUITE=trixie # Debian 13
 ARCH=amd64
 MIRROR=http://deb.debian.org/debian
 OUT_DIR=""
+RELEASE=""
 VERSION=""
 
 usage() {
 	cat <<USAGE
-Usage: $0 --version V [options]
+Usage: $0 --release FILE [options]
 
-  --version V        version in the file name, e.g. v1.0.0
+  --release FILE     the release tarball from "make release" (dist/printserver-<version>.tar.gz)
+  --version V        version in the file name (default: from the tarball's name)
   --airsane-ref REF  AirSane branch, tag or commit to build (default: $AIRSANE_REF)
   --mirror URL       Debian mirror (default: $MIRROR)
   --out DIR          output directory (default: ./dist)
@@ -63,6 +70,7 @@ log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
 while [ $# -gt 0 ]; do
 	case "$1" in
+	--release) RELEASE=${2:?}; shift ;;
 	--version) VERSION=${2:?}; shift ;;
 	--airsane-ref) AIRSANE_REF=${2:?}; shift ;;
 	--mirror) MIRROR=${2:?}; shift ;;
@@ -77,15 +85,20 @@ done
 for tool in mmdebstrap zstd git curl; do
 	command -v "$tool" >/dev/null || die "$tool not found: apt install mmdebstrap zstd git curl"
 done
-[ -n "$VERSION" ] || die "--version is required"
+[ -f "$RELEASE" ] || die "--release FILE is required (make release VERSION=v1.2.3)"
+[ -n "$VERSION" ] || VERSION=$(basename "$RELEASE" | sed -n 's/^printserver-\(.*\)\.tar\.gz$/\1/p')
+[ -n "$VERSION" ] || die "can't tell the version from $RELEASE; pass --version"
 OS_VERSION=13
 
-here=$(cd "$(dirname "$0")" && pwd)
-files="$here/files"
 OUT_DIR=${OUT_DIR:-$PWD/dist}
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+stage="$work/release"
+mkdir -p "$stage"
+tar -xzf "$RELEASE" -C "$stage" --strip-components=1
+[ -f "$stage/deploy/install.sh" ] || die "$RELEASE has no deploy/install.sh"
+[ "$(cat "$stage/VERSION" 2>/dev/null)" = "$VERSION" ] || die "$RELEASE says it is version '$(cat "$stage/VERSION" 2>/dev/null)', not $VERSION"
 
 # Sources name Debian's keyring explicitly, so the build works on an Ubuntu
 # machine too. The keyring package also goes in the image.
@@ -143,11 +156,6 @@ echo "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://
 in_root apt-get update -q >/dev/null
 in_root apt-get install -y -q tailscale >/dev/null
 need usr/sbin/tailscaled
-# tailscaled needs /dev/net/tun, which the Proxmox host passes in. Until
-# then it stays quiet instead of failing over and over.
-install -d "\$root/etc/systemd/system/tailscaled.service.d"
-install -m 0644 "$files/tailscaled-needs-tun.conf" "\$root/etc/systemd/system/tailscaled.service.d/needs-tun.conf"
-
 # AirSane (shares SANE scanners as AirScan/eSCL): not in Debian, so compiled here.
 in_root apt-get install -y -q ${BUILD_DEPS[*]} >/dev/null
 mkdir -p "\$root/usr/src/airsane"
@@ -164,33 +172,20 @@ fi
 	{ echo "AirSane installed no airsaned.service" >&2; exit 1; }
 install -d "\$root/usr/local/share/$APP"
 echo "$airsane_commit" >"\$root/usr/local/share/$APP/airsane-commit"
-echo "$VERSION" >"\$root/usr/local/share/$APP/version"
 
-# CUPS: listen on the network, share printers, admin pages for the LAN and the tailnet.
-install -m 0644 "$files/cupsd.conf" "\$root/etc/cups/cupsd.conf"
-in_root cupsd -t >/dev/null 2>&1 || { echo "cupsd rejects files/cupsd.conf:" >&2; in_root cupsd -t >&2 || true; exit 1; }
-
-# ipp-usb: a container gets no udev events, so it runs all the time instead
-# of being started when a device is plugged in. "interface = all" puts a
-# driverless (IPP-over-USB) printer/scanner straight on the network.
-need etc/ipp-usb/ipp-usb.conf
-sed -i 's/^\([[:space:]]*interface[[:space:]]*=\).*/\1 all/' "\$root/etc/ipp-usb/ipp-usb.conf"
+# The print server's own files, put in place by the installer that updates
+# also use: one way to install.
+mkdir -p "\$root/opt/$APP-release"
+cp -R "$stage/." "\$root/opt/$APP-release/"
+in_root env PRINTSERVER_FRESH=1 sh /opt/$APP-release/deploy/install.sh
+rm -rf "\$root/opt/$APP-release"
+in_root cupsd -t >/dev/null 2>&1 || { echo "cupsd rejects deploy/files/cupsd.conf:" >&2; in_root cupsd -t >&2 || true; exit 1; }
 grep -Eq '^[[:space:]]*interface[[:space:]]*= all' "\$root/etc/ipp-usb/ipp-usb.conf" ||
 	{ echo "could not set 'interface = all' in ipp-usb.conf" >&2; exit 1; }
-install -m 0644 "$files/ipp-usb-standalone.service" "\$root/etc/systemd/system/ipp-usb-standalone.service"
-
-# Avahi: its process limit counts every container on the host that shares
-# the same user mapping, so in an unprivileged container it stops the daemon.
-need etc/avahi/avahi-daemon.conf
-sed -i 's/^rlimit-nproc=/#rlimit-nproc=/' "\$root/etc/avahi/avahi-daemon.conf"
-
-# First-boot setup; CUPS waits for it.
-install -m 0755 "$here/$APP-firstboot.sh" "\$root/usr/local/sbin/$APP-firstboot"
-install -m 0644 "$here/$APP-firstboot.service" "\$root/etc/systemd/system/$APP-firstboot.service"
-install -d "\$root/etc/systemd/system/cups.service.d"
-install -m 0644 "$here/$APP-after-firstboot.conf" "\$root/etc/systemd/system/cups.service.d/firstboot.conf"
-install -m 0755 "$files/printserver-status" "\$root/usr/local/bin/printserver-status"
 in_root systemctl enable ${UNITS[*]} >/dev/null 2>&1
+for u in printserver-firstboot.service printserver-admin.service printserver-update-check.timer ipp-usb-standalone.service; do
+	in_root systemctl is-enabled "\$u" >/dev/null || { echo "\$u is not enabled in the image" >&2; exit 1; }
+done
 
 cat >"\$root/etc/motd" <<'MOTD'
 
@@ -208,7 +203,8 @@ for f in ${REQUIRE[*]}; do need "\$f"; done
 # Nothing that must be unique per container, and no caches.
 rm -f "\$root"/etc/ssh/ssh_host_*
 rm -f "\$root/etc/ssl/private/ssl-cert-snakeoil.key" "\$root/etc/ssl/certs/ssl-cert-snakeoil.pem"
-rm -rf "\$root"/etc/cups/ssl/* "\$root"/var/lib/tailscale/*
+rm -rf "\$root"/etc/cups/ssl/* "\$root"/var/lib/tailscale/* "\$root/etc/printserver/admin.hash"
+find "\$root/usr/local/lib/$APP" -name __pycache__ -prune -exec rm -rf {} +
 : >"\$root/etc/machine-id"
 rm -f "\$root/var/lib/dbus/machine-id" "\$root/etc/hostname"
 rm -rf "\$root"/var/lib/apt/lists/* "\$root"/var/cache/apt/*.bin "\$root"/var/cache/apt/archives/*.deb

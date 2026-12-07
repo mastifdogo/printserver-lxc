@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Print server</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<main id="login" hidden>
+  <form id="login-form" class="card narrow">
+    <h1>Print server</h1>
+    <label>Admin password <input type="password" id="login-password" autocomplete="current-password" required autofocus></label>
+    <p class="hint">The first password is in <code>/root/printserver-admin-password</code> inside the container.</p>
+    <p class="error" id="login-error" role="alert"></p>
+    <button class="primary">Log in</button>
+  </form>
+</main>
+
+<main id="app" hidden>
+  <header>
+    <div>
+      <h1 id="hostname">Print server</h1>
+      <p class="hint" id="addresses"></p>
+    </div>
+    <button id="logout">Log out</button>
+  </header>
+  <p class="banner error" id="error" role="alert" hidden></p>
+  <p class="banner notice" id="notice" role="status" hidden></p>
+
+  <section class="card">
+    <div class="head">
+      <h2>Printers</h2>
+      <button id="find-printers" class="primary">Add a printer</button>
+    </div>
+    <div id="printers"></div>
+    <div id="add-panel" hidden>
+      <h3>Printers found</h3>
+      <div id="devices"></div>
+      <p><button id="manual">Enter an address instead</button></p>
+      <form id="add-form" hidden>
+        <h3>New printer</h3>
+        <label>Address <input id="add-uri" required spellcheck="false" placeholder="ipp://192.168.1.50/ipp/print"></label>
+        <label>Name <span class="hint">(no spaces)</span> <input id="add-name" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}" spellcheck="false"></label>
+        <label>Description <input id="add-description" maxlength="120"></label>
+        <label>Location <input id="add-location" maxlength="120" placeholder="Office"></label>
+        <label>Driver <span class="hint">(type the make or model to search)</span> <input id="driver-search" spellcheck="false" autocomplete="off"></label>
+        <select id="add-model" size="6" required></select>
+        <label class="check"><input type="checkbox" id="add-shared" checked> Share on the network</label>
+        <p><button class="primary">Add printer</button> <button type="button" id="add-cancel">Cancel</button></p>
+      </form>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="head">
+      <h2>Scanners</h2>
+      <span><a id="scan-link" class="button" target="_blank" rel="noopener">Open the scan page</a> <button id="find-scanners">Look for scanners</button></span>
+    </div>
+    <div id="scanners"><p class="hint">Scanners are shared by themselves; nothing needs adding. "Look for scanners" shows what the server sees.</p></div>
+  </section>
+
+  <section class="card">
+    <div class="head">
+      <h2>USB devices</h2>
+      <button id="rescan">Rescan devices</button>
+    </div>
+    <div id="usb"></div>
+  </section>
+
+  <section class="card">
+    <h2>Services</h2>
+    <div id="services"></div>
+    <pre id="logs" hidden></pre>
+  </section>
+
+  <section class="card">
+    <h2>Tailscale</h2>
+    <div id="tailscale"></div>
+  </section>
+
+  <section class="card">
+    <div class="head">
+      <h2>Updates</h2>
+      <span><button id="update-check">Check now</button> <button id="update-install" class="primary" hidden>Install update</button></span>
+    </div>
+    <div id="update"></div>
+    <p class="hint">The server looks for a new release once a day. Nothing is installed until you press "Install update".</p>
+  </section>
+
+  <section class="card">
+    <h2>Admin password</h2>
+    <form id="password-form" class="row">
+      <label>Current <input type="password" id="pw-current" autocomplete="current-password" required></label>
+      <label>New <span class="hint">(8 or more characters)</span> <input type="password" id="pw-new" autocomplete="new-password" minlength="8" required></label>
+      <button>Change password</button>
+    </form>
+    <p class="hint">The same password is used for CUPS's own pages on port 631 (user <code>admin</code>).</p>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

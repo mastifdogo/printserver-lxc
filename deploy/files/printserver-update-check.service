@@ -1,0 +1,12 @@
+# /etc/systemd/system/printserver-update-check.service
+# Only looks whether a newer release exists, so the admin page can say so.
+# It installs nothing.
+[Unit]
+Description=Print server: look for a newer release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/printserver-update check
+TimeoutStartSec=5min

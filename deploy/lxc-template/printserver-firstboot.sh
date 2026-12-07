@@ -3,7 +3,7 @@
 # /usr/local/sbin/printserver-firstboot and run once by
 # printserver-firstboot.service, before CUPS. It gives every container its own:
 #   - SSH host keys (if Proxmox didn't make them) and TLS key
-#   - "admin" login for the CUPS pages, with a random password
+#   - admin password (the admin page, and user "admin" on the CUPS pages)
 # Safe to run again: it stops at once if the state file exists, and each step
 # checks before it acts. Works without systemd, so it can be tried in a chroot.
 set -eu
@@ -38,15 +38,21 @@ if [ ! -s "$PW_FILE" ]; then
 	(umask 077 && printf '%s\n' "$pw" >"$PW_FILE")
 	printf '%s:%s\n' "$ADMIN_USER" "$pw" | chpasswd
 fi
+# The admin page keeps its own copy of the password (hashed).
+if [ ! -s /etc/printserver/admin.hash ]; then
+	/usr/local/sbin/printserver-admin set-password --keep-file <"$PW_FILE"
+fi
 
 cat >/etc/motd <<MOTD
 
   Print server                       (addresses: hostname -I)
-  Printers:   https://<address>:631/   add one under Administration
-              login: $ADMIN_USER / the password in $PW_FILE
+  Admin page: https://<address>/       printers, scanners, updates
+              password: in $PW_FILE (until you change it on the page)
+  CUPS pages: https://<address>:631/   user $ADMIN_USER, same password
   Scanner:    http://<address>:8090/   scan from a browser
   What the server sees:   printserver-status
   Tailscale:  tailscale up             (after the host passes in /dev/net/tun)
+  Lost the password:      printserver-admin reset-password
   Logs:       journalctl -u cups -u airsaned -u ipp-usb-standalone
 
 MOTD

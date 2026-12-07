@@ -4,7 +4,7 @@
 line() { printf '\n== %s\n' "$*"; }
 
 line "Services"
-for u in printserver-firstboot cups avahi-daemon ipp-usb-standalone airsaned tailscaled; do
+for u in printserver-firstboot printserver-admin cups avahi-daemon ipp-usb-standalone airsaned tailscaled; do
 	printf '  %-22s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
 done
 
@@ -27,6 +27,9 @@ lpstat -v 2>/dev/null || echo "  none"
 
 line "Scanners (scanimage -L)"
 scanimage -L 2>/dev/null || echo "  none"
+
+line "Version"
+echo "  $(cat /usr/local/share/printserver/version 2>/dev/null || echo unknown)   (newer release: printserver-update check)"
 
 line "Addresses"
 echo "  LAN:      $(hostname -I 2>/dev/null)"

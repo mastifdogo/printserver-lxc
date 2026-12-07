@@ -1,0 +1,13 @@
+# /etc/systemd/system/printserver-update.service
+# Installs a newer release from GitHub. Nothing starts this by itself: the
+# admin page's "Install update" button does, or
+#   systemctl start printserver-update      (or: printserver-update install)
+[Unit]
+Description=Print server: install the latest release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/printserver-update install
+TimeoutStartSec=15min

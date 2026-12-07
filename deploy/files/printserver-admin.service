@@ -1,0 +1,15 @@
+# /etc/systemd/system/printserver-admin.service
+[Unit]
+Description=Print server admin page (https, port 443)
+Requires=printserver-firstboot.service
+After=printserver-firstboot.service network.target cups.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/printserver-admin serve
+Restart=on-failure
+RestartSec=5
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

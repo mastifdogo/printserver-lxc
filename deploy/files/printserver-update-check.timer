@@ -1,0 +1,12 @@
+# /etc/systemd/system/printserver-update-check.timer
+[Unit]
+Description=Print server: look for a newer release once a day
+
+[Timer]
+OnBootSec=15min
+OnCalendar=daily
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

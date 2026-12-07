@@ -1,0 +1,228 @@
+'use strict';
+const $ = (id) => document.getElementById(id);
+
+// h('div', {class: 'x', onclick: fn}, child, 'text', ...): builds an element; text is never parsed as HTML.
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (v === true) el.setAttribute(k, '');
+    else if (v !== false && v != null) el.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c != null && c !== false) el.append(c);
+  return el;
+}
+const tag = (text, kind) => h('span', {class: 'tag ' + (kind || '')}, text);
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+  let res;
+  try { res = await fetch(path, opts); } catch (e) { throw new Error('The server did not answer.'); }
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== '/api/login') { showLogin(); throw new Error('Log in again.'); }
+  if (!res.ok) throw new Error(data.error || 'The server answered ' + res.status + '.');
+  return data;
+}
+
+function say(id, text) {
+  const el = $(id);
+  el.textContent = text || '';
+  el.hidden = !text;
+  if (text && id === 'notice') setTimeout(() => { if (el.textContent === text) el.hidden = true; }, 6000);
+}
+// Runs an action from a button: disables it meanwhile, shows the error or a notice, reloads.
+async function act(button, fn, done) {
+  say('error', ''); say('notice', '');
+  if (button) button.disabled = true;
+  try { await fn(); if (done) say('notice', done); await load(); }
+  catch (e) { say('error', e.message); }
+  finally { if (button) button.disabled = false; }
+}
+
+function showLogin() { $('app').hidden = true; $('login').hidden = false; $('login-password').focus(); }
+
+let current = null;
+
+async function load() {
+  const s = await api('/api/state');
+  current = s;
+  $('login').hidden = true; $('app').hidden = false;
+  $('hostname').textContent = s.hostname;
+  document.title = s.hostname + ' · print server';
+  $('addresses').textContent = s.addresses.join('  ·  ');
+  $('scan-link').href = 'http://' + location.hostname + ':8090/';
+  renderPrinters(s.printers);
+  renderUsb(s.usb);
+  renderServices(s.services);
+  renderTailscale(s.tailscale);
+  renderUpdate(s.update);
+}
+
+function renderPrinters(list) {
+  const box = $('printers');
+  if (!list.length) { box.replaceChildren(h('p', {class: 'hint'}, 'No printers yet. "Add a printer" lists the ones this server can see.')); return; }
+  box.replaceChildren(...list.map((p) => {
+    const post = (action, done) => (e) => act(e.target, () => api('/api/printers/' + encodeURIComponent(p.name) + '/' + action, {}), done);
+    const state = p.state === 'paused' ? tag('paused', 'warn') : p.state === 'printing' ? tag('printing', 'good') : tag('ready', 'good');
+    return h('div', {class: 'item'},
+      h('div', {class: 'what'},
+        h('strong', null, p.description || p.name), state,
+        p.default && tag('default'), p.shared ? tag('shared') : tag('not shared', 'warn'),
+        p.jobs ? tag(p.jobs + (p.jobs === 1 ? ' job' : ' jobs') + ' waiting') : null,
+        h('small', null, p.name + (p.location ? ' · ' + p.location : '') + (p.model ? ' · ' + p.model : '')),
+        h('small', null, p.uri),
+        p.detail && h('small', null, p.detail)),
+      h('div', {class: 'actions'},
+        h('button', {onclick: post('test', 'Test page sent to ' + p.name + '.')}, 'Test page'),
+        p.state === 'paused' ? h('button', {onclick: post('resume')}, 'Resume') : h('button', {onclick: post('pause')}, 'Pause'),
+        h('button', {onclick: post(p.shared ? 'unshare' : 'share')}, p.shared ? 'Stop sharing' : 'Share'),
+        !p.default && h('button', {onclick: post('default')}, 'Make default'),
+        p.jobs ? h('button', {onclick: post('cancel')}, 'Cancel jobs') : null,
+        h('button', {class: 'danger', onclick: (e) => { if (confirm('Remove the printer "' + p.name + '"?')) post('delete', 'Removed ' + p.name + '.')(e); }}, 'Remove')));
+  }));
+}
+
+function renderUsb(usb) {
+  const box = $('usb');
+  if (!usb.passed_in) {
+    box.replaceChildren(h('p', {class: 'error'}, 'No USB devices are passed into this container. On the Proxmox host run pve-printserver-setup.sh <ctid>, then restart the container.'));
+  } else if (!usb.devices.length) {
+    box.replaceChildren(h('p', {class: 'hint'}, 'Nothing is plugged in (or the host passes nothing through).'));
+  } else {
+    box.replaceChildren(...usb.devices.map((d) => h('div', {class: 'item'},
+      h('div', {class: 'what'}, h('strong', null, d.label), d.usable ? tag('usable', 'good') : tag('not usable', 'bad'),
+        h('small', null, 'ID ' + d.id + (d.usable ? '' : ' · the host has not opened this device to the container: on the host run  sh pve-printserver-setup.sh <ctid> ' + d.vendor + '  and replug it')))))); 
+  }
+}
+
+function renderServices(list) {
+  $('services').replaceChildren(...list.map((s) => h('div', {class: 'item'},
+    h('div', {class: 'what'}, h('strong', null, s.unit), tag(s.state, s.state === 'active' ? 'good' : s.state === 'inactive' ? 'warn' : 'bad')),
+    h('div', {class: 'actions'},
+      h('button', {onclick: async (e) => {
+        e.target.disabled = true;
+        try { const r = await api('/api/logs?unit=' + encodeURIComponent(s.unit)); $('logs').textContent = r.text || 'No log lines.'; $('logs').hidden = false; }
+        catch (err) { say('error', err.message); }
+        e.target.disabled = false;
+      }}, 'Log'),
+      h('button', {onclick: (e) => act(e.target, () => api('/api/services/' + s.unit + '/restart', {}), 'Restarted ' + s.unit + '.')}, 'Restart')))));
+}
+
+function renderTailscale(t) {
+  const box = $('tailscale');
+  if (t.state === 'no-device') box.replaceChildren(h('p', {class: 'hint'}, 'Not available: the Proxmox host has not passed /dev/net/tun into this container (pve-printserver-setup.sh does that).'));
+  else if (t.state === 'Running') box.replaceChildren(h('p', null, 'Connected as ', h('strong', null, t.name || '?'), ' · ' + t.addresses.join(' · ')),
+    h('p', {class: 'hint'}, 'From your tailnet: this page at https://' + (t.name || '<name>') + '/ , printers at ipp://' + (t.name || '<name>') + ':631/printers/<printer name>'));
+  else box.replaceChildren(h('p', null, 'Not connected. In the container run ', h('code', null, 'tailscale up'), ' and open the link it prints.'));
+}
+
+function renderUpdate(u) {
+  const lines = [h('p', null, 'Installed: ', h('strong', null, u.installed || 'unknown'),
+    u.latest && u.latest !== u.installed ? [' · latest: ', h('strong', null, u.latest)] : null,
+    u.running ? tag('installing…', 'warn') : u.state === 'available' ? tag('update available', 'warn') : u.state === 'current' ? tag('up to date', 'good') : u.state === 'error' ? tag('check failed', 'bad') : null)];
+  if (u.message) lines.push(h('p', {class: u.state === 'error' ? 'error' : 'hint'}, u.message));
+  if (u.checked_at) lines.push(h('p', {class: 'hint'}, 'Last checked ' + new Date(u.checked_at).toLocaleString()));
+  $('update').replaceChildren(...lines);
+  $('update-install').hidden = u.state !== 'available' || u.running;
+}
+
+// --- adding a printer -------------------------------------------------------
+async function findPrinters(button) {
+  $('add-panel').hidden = false;
+  $('devices').replaceChildren(h('p', {class: 'hint'}, 'Looking for printers (about ten seconds)…'));
+  button.disabled = true;
+  try {
+    const r = await api('/api/devices');
+    const used = new Set((current ? current.printers : []).map((p) => p.uri));
+    if (!r.devices.length) $('devices').replaceChildren(h('p', {class: 'hint'}, 'None found. Check "USB devices" below, or enter a network printer\'s address.'));
+    else $('devices').replaceChildren(...r.devices.map((d) => h('div', {class: 'item'},
+      h('div', {class: 'what'}, h('strong', null, d.info), d.driverless && tag('driverless'), used.has(d.uri) && tag('already added'), h('small', null, d.uri)),
+      h('div', {class: 'actions'}, h('button', {onclick: () => openForm(d)}, 'Add')))));
+  } catch (e) { $('devices').replaceChildren(h('p', {class: 'error'}, e.message)); }
+  button.disabled = false;
+}
+
+function openForm(d) {
+  $('add-form').hidden = false;
+  $('add-uri').value = d ? d.uri : '';
+  const label = d ? (d.model || d.info) : '';
+  $('add-name').value = label.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40);
+  $('add-description').value = label;
+  $('driver-search').value = d && !d.driverless ? (d.model || '') : '';
+  searchDrivers(!d || d.driverless || !d.model);
+  $('add-form').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  (d ? $('add-name') : $('add-uri')).focus();
+}
+
+let searchTimer = null;
+async function searchDrivers(preferDriverless) {
+  const sel = $('add-model');
+  const base = [['everywhere', 'Driverless (IPP Everywhere / AirPrint): for network and modern USB printers'], ['raw', 'Raw: the computers that print bring their own driver']];
+  let found = [];
+  const q = $('driver-search').value.trim();
+  if (q) { try { found = (await api('/api/drivers?q=' + encodeURIComponent(q))).drivers.map((x) => [x.name, x.label]); } catch (e) { say('error', e.message); } }
+  const all = preferDriverless || !found.length ? base.concat(found) : found.concat(base);
+  sel.replaceChildren(...all.map(([v, t]) => h('option', {value: v}, t)));
+  sel.selectedIndex = 0;
+}
+
+// --- wiring -----------------------------------------------------------------
+$('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('login-error').textContent = '';
+  try { await api('/api/login', {password: $('login-password').value}); $('login-password').value = ''; await load(); }
+  catch (err) { $('login-error').textContent = err.message; }
+});
+$('logout').addEventListener('click', async () => { try { await api('/api/logout', {}); } catch (e) { /* logged out either way */ } showLogin(); });
+$('find-printers').addEventListener('click', (e) => findPrinters(e.target));
+$('manual').addEventListener('click', () => openForm(null));
+$('add-cancel').addEventListener('click', () => { $('add-form').hidden = true; });
+$('driver-search').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => searchDrivers(false), 300); });
+$('add-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const name = $('add-name').value;
+  act(e.submitter, async () => {
+    await api('/api/printers', {name, uri: $('add-uri').value, model: $('add-model').value, description: $('add-description').value,
+      location: $('add-location').value, shared: $('add-shared').checked});
+    $('add-form').hidden = true; $('add-panel').hidden = true;
+  }, 'Added ' + name + '.');
+});
+$('find-scanners').addEventListener('click', async (e) => {
+  e.target.disabled = true;
+  $('scanners').replaceChildren(h('p', {class: 'hint'}, 'Looking for scanners…'));
+  try {
+    const r = await api('/api/scanners');
+    const rows = r.scanners.map((s) => h('div', {class: 'item'}, h('div', {class: 'what'}, h('strong', null, (s.vendor + ' ' + s.model).trim()), tag(s.kind), h('small', null, s.device))));
+    if (r.driverless) rows.push(h('h3', null, 'Driverless USB devices (shared directly)'), h('pre', null, r.driverless));
+    $('scanners').replaceChildren(...(rows.length ? rows : [h('p', {class: 'hint'}, 'No scanner found. Check "USB devices" below, then "Rescan devices".')]));
+  } catch (err) { $('scanners').replaceChildren(h('p', {class: 'error'}, err.message)); }
+  e.target.disabled = false;
+});
+$('rescan').addEventListener('click', (e) => act(e.target, () => api('/api/rescan', {}), 'Printing and scanning services restarted.'));
+$('update-check').addEventListener('click', (e) => act(e.target, () => api('/api/update/check', {})));
+$('update-install').addEventListener('click', (e) => {
+  if (!confirm('Install the update now? The admin page restarts; printing continues.')) return;
+  act(e.target, async () => { await api('/api/update/install', {}); waitForUpdate(); }, 'Installing the update. This page reloads when it is done.');
+});
+function waitForUpdate() {
+  const was = current && current.update.installed;
+  let tries = 0;
+  const t = setInterval(async () => {
+    tries += 1;
+    try {
+      const s = await api('/api/state');
+      if ((s.update.installed !== was && !s.update.running) || s.update.state === 'error' || tries > 60) { clearInterval(t); location.reload(); }
+    } catch (e) { if (e.message === 'Log in again.' || tries > 60) { clearInterval(t); location.reload(); } }
+  }, 3000);
+}
+$('password-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  say('error', '');
+  try {
+    await api('/api/password', {current: $('pw-current').value, new: $('pw-new').value});
+    $('pw-current').value = ''; $('pw-new').value = '';
+    showLogin(); $('login-error').textContent = 'Password changed. Log in with the new one.';
+  } catch (err) { say('error', err.message); }
+});
+
+load().catch(() => showLogin());

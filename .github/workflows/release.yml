@@ -7,6 +7,7 @@
 #
 # Release assets:
 #   debian-13-printserver_<tag>_amd64.tar.zst    Proxmox CT template
+#   printserver-<tag>.tar.gz                     what a running server's "Install update" installs
 #   pve-printserver-setup.sh                     run once on the Proxmox host
 #   SHA256SUMS
 name: Release
@@ -45,10 +46,14 @@ jobs:
             exit 1
           fi
 
-      - name: Check the scripts
+      - name: Test
         run: |
+          make test
           shellcheck -S warning deploy/lxc-template/build-lxc-template.sh deploy/lxc-template/printserver-firstboot.sh \
-            deploy/lxc-template/files/printserver-status deploy/host/pve-printserver-setup.sh
+            deploy/install.sh deploy/files/printserver-status deploy/host/pve-printserver-setup.sh
+
+      - name: Build the release tarball
+        run: make release VERSION="$VERSION" # → dist/printserver-$VERSION.tar.gz
 
       - name: Install image build tools
         # mmdebstrap and Debian's archive keyring come straight from Debian's
@@ -78,7 +83,7 @@ jobs:
 
       - name: Build the LXC template
         run: |
-          sudo deploy/lxc-template/build-lxc-template.sh --version "$VERSION"
+          sudo deploy/lxc-template/build-lxc-template.sh --release "dist/printserver-$VERSION.tar.gz"
           sudo chown -R "$(id -u):$(id -g)" dist
 
       - name: Check the template
@@ -88,11 +93,12 @@ jobs:
           pip install --quiet zstandard
           python3 deploy/lxc-template/check-template.py dist/debian-*-printserver_"$VERSION"_amd64.tar.zst \
             --require usr/sbin/cupsd --require usr/local/bin/airsaned --require usr/sbin/tailscaled \
-            --require usr/sbin/ipp-usb --require usr/local/sbin/printserver-firstboot
+            --require usr/sbin/ipp-usb --require usr/local/sbin/printserver-firstboot \
+            --require usr/local/sbin/printserver-admin --require usr/local/sbin/printserver-update
 
       - name: Try first boot in the image
-        # Not a booted container: it unpacks the template and runs the
-        # first-boot script and a few programs inside it.
+        # Not a booted container: it unpacks the template, runs the first-boot
+        # script inside it, then starts the admin page there and logs in.
         run: |
           set -euo pipefail
           mkdir rootfs
@@ -112,16 +118,31 @@ jobs:
             ! ldd /usr/local/bin/airsaned | grep "not found"
             grep -q "= all" /etc/ipp-usb/ipp-usb.conf
             cat /usr/lib/systemd/system/airsaned.service /etc/default/airsane 2>/dev/null || true
-            for u in printserver-firstboot cups avahi-daemon airsaned ipp-usb-standalone tailscaled ssh; do
+            for u in printserver-firstboot printserver-admin printserver-update-check.timer cups avahi-daemon airsaned ipp-usb-standalone tailscaled ssh; do
               printf "%s: " "$u"; systemctl is-enabled "$u"
             done
-            dpkg-query -W cups tailscale ipp-usb sane-airscan
-          '
+            [ "$(stat -c %a /etc/printserver/admin.hash)" = 600 ]
+            [ "$(cat /usr/local/share/printserver/version)" = "$0" ]
+            dpkg-query -W cups tailscale ipp-usb sane-airscan python3
+          ' "$VERSION"
+          # The admin page, over HTTPS with the certificate first boot made.
+          sudo chroot rootfs env PRINTSERVER_HTTPS_PORT=8443 PRINTSERVER_HTTP_PORT=8480 /usr/local/sbin/printserver-admin serve &
+          for _ in $(seq 1 20); do curl -ksf -o /dev/null https://localhost:8443/ && break; sleep 1; done
+          pw=$(sudo cat rootfs/root/printserver-admin-password)
+          curl -ksf https://localhost:8443/ | grep -q "<title>Print server</title>"
+          curl -ksf https://localhost:8443/app.js >/dev/null
+          [ "$(curl -ks -o /dev/null -w "%{http_code}" https://localhost:8443/api/state)" = 401 ]
+          [ "$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" http://localhost:8480/)" = "301 https://localhost:8443/" ]
+          [ "$(curl -ks -o /dev/null -w "%{http_code}" -H "Content-Type: application/json" -d '{"password":"wrong"}' https://localhost:8443/api/login)" = 401 ]
+          curl -ksf -c jar -H "Content-Type: application/json" -d "{\"password\":\"$pw\"}" https://localhost:8443/api/login
+          curl -ksf -b jar https://localhost:8443/api/state | tee state.json | python3 -m json.tool
+          python3 -c 'import json,sys; s=json.load(open("state.json")); assert s["update"]["installed"]==sys.argv[1] and s["password_file"] is True, s' "$VERSION"
+          sudo pkill -f "printserver_admin.py serve"
 
       - name: Checksums
         run: |
           cp deploy/host/pve-printserver-setup.sh dist/
-          cd dist && sha256sum debian-*-printserver_"$VERSION"_amd64.tar.zst pve-printserver-setup.sh > SHA256SUMS && cat SHA256SUMS
+          cd dist && sha256sum debian-*-printserver_"$VERSION"_amd64.tar.zst "printserver-$VERSION.tar.gz" pve-printserver-setup.sh > SHA256SUMS && cat SHA256SUMS
 
       - name: Release notes
         run: |
@@ -144,6 +165,16 @@ jobs:
           container. The steps are in the
           [README]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#readme).
 
+          ## A server that is already running
+
+          Open its admin page (\`https://<address>/\`) → Updates → Check now →
+          Install update. A container made from v0.0.0 has no admin page yet;
+          inside it (\`pct enter <ctid>\`), once:
+
+          \`\`\`sh
+          cd /tmp && curl -fsSL $base/printserver-$VERSION.tar.gz | tar xz && sh printserver-$VERSION/deploy/install.sh
+          \`\`\`
+
           AirSane built from commit \`$(cat dist/airsane-commit)\`.
           EOF
           cat notes.md
@@ -152,7 +183,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=(dist/debian-*-printserver_"$VERSION"_amd64.tar.zst dist/pve-printserver-setup.sh dist/SHA256SUMS)
+          assets=(dist/debian-*-printserver_"$VERSION"_amd64.tar.zst "dist/printserver-$VERSION.tar.gz" dist/pve-printserver-setup.sh dist/SHA256SUMS)
           if gh release view "$VERSION" >/dev/null 2>&1; then
             # A re-run: replace the assets, keep the release.
             gh release upload "$VERSION" "${assets[@]}" --clobber
