@@ -113,7 +113,7 @@ jobs:
             id admin | grep -q lpadmin
             [ "$(stat -c %a /root/printserver-admin-password)" = 600 ]
             [ -s /etc/ssh/ssh_host_ed25519_key ]
-            grep -q "password in /root/printserver-admin-password" /etc/motd
+            grep -q "Admin page: https" /etc/motd && grep -q "/root/printserver-admin-password" /etc/motd
             cupsd -t
             ! ldd /usr/local/bin/airsaned | grep "not found"
             grep -q "= all" /etc/ipp-usb/ipp-usb.conf
