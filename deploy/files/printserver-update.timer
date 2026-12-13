@@ -1,0 +1,14 @@
+# /etc/systemd/system/printserver-update.timer: gives automatic updates (and the
+# daily look for a new release) their chance. The updater decides whether
+# anything is due.
+[Unit]
+Description=Print server: nightly update check
+
+[Timer]
+OnBootSec=5min
+OnCalendar=*-*-* 03:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -95,9 +95,77 @@ class Passwords(unittest.TestCase):
         self.assertNotEqual(stored, admin.hash_password("correct horse"))
 
     def test_rules(self):
-        for bad in ("short", "has:colon-in-it", "line\nbreak-here"):
+        for bad in ("abc", "has:colon-in-it", "line\nbreak-here"):
             with self.assertRaises(ValueError):
                 admin.set_password(bad)
+
+
+class FirstPassword(unittest.TestCase):
+    """The generated password must be replaced at the first sign-in, and the page
+    does nothing else until it is."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.saved = admin.ETC, admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.run
+        admin.ETC = d
+        admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE = d + "/admin.hash", d + "/must-change", d + "/pw"
+        admin.run = lambda args, timeout=30, stdin=None: (0, "", "")  # no chpasswd here
+        admin.SESSIONS.drop()
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), admin.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = "http://127.0.0.1:%d" % self.server.server_address[1]
+        self.cookie = None
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        admin.ETC, admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.run = self.saved
+        self.tmp.cleanup()
+
+    def call(self, path, body=None):
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(self.base + path, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        if self.cookie:
+            req.add_header("Cookie", self.cookie)
+        try:
+            with urllib.request.urlopen(req) as r:
+                code, headers, data = r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            code, headers, data = e.code, e.headers, e.read()
+        c = headers.get("Set-Cookie")
+        if c:
+            self.cookie = c.split(";")[0]
+        return code, json.loads(data or b"{}")
+
+    def test_must_change_then_free(self):
+        admin.set_password("generated-one", keep_file=True, must_change=True)
+        self.assertEqual(self.call("/api/login", {"password": "generated-one"}), (200, {"ok": True, "must_change": True}))
+        self.assertEqual(self.call("/api/me")[1]["must_change"], True)
+        code, body = self.call("/api/state")
+        self.assertEqual((code, body["must_change"]), (403, True))
+        self.assertEqual(self.call("/api/update/run", {})[0], 403)
+        self.assertEqual(self.call("/api/password", {"current": "wrong", "new": "abcd"})[0], 400)
+        self.assertEqual(self.call("/api/password", {"current": "generated-one", "new": "abc"})[0], 400)  # too short
+        self.assertEqual(self.call("/api/password", {"current": "generated-one", "new": "abcd"}), (200, {"ok": True}))
+        self.assertFalse(os.path.exists(admin.MUST_CHANGE))
+        self.assertEqual(self.call("/api/me")[1]["must_change"], False)  # still signed in, with a new session
+        self.assertEqual(self.call("/api/login", {"password": "generated-one"})[0], 401)
+        self.assertEqual(self.call("/api/login", {"password": "abcd"}), (200, {"ok": True, "must_change": False}))
+
+    def test_reset_asks_again(self):
+        admin.set_password("mine")
+        self.assertFalse(os.path.exists(admin.MUST_CHANGE))
+        admin.reset_password()
+        self.assertTrue(os.path.exists(admin.MUST_CHANGE))
+
+    def test_health_needs_no_login(self):
+        code, body = self.call("/health")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn("version", body)
 
 
 class Versions(unittest.TestCase):
@@ -116,18 +184,22 @@ class Versions(unittest.TestCase):
         self.assertEqual(update.checksum_for(sums, "other"), "b" * 64)
         self.assertIsNone(update.checksum_for(sums, "missing"))
 
-    def test_rate_limit_message(self):
-        msg = update.explain_http(403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1700000000"}, False)
-        self.assertIn("limit", msg)
-        self.assertIn("GITHUB_TOKEN", msg)
-        self.assertIn("private", update.explain_http(404, {}, False))
+    def test_refusals_are_explained(self):
+        self.assertIn("hour", update.explain_http(429))
+        self.assertIn("private", update.explain_http(404))
 
 
-def release_tarball(tag, marker):
-    """A release whose installer writes its version where the updater reads it."""
+def release_tarball(tag, root, broken=False):
+    """A release whose installer installs a pretend program and its version, the way
+    deploy/install.sh does (into PRINTSERVER_ROOT); a broken one fails half-way."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as t:
-        script = ('#!/bin/sh\nset -eu\nd=$(cd "$(dirname "$0")/.." && pwd)\ncp "$d/VERSION" "%s"\n' % marker).encode()
+        script = ('#!/bin/sh\nset -eu\nd=$(cd "$(dirname "$0")/.." && pwd)\n'
+                  'echo "%s" > "%s/usr/local/lib/printserver/program"\n'
+                  'touch "%s/usr/local/lib/printserver/added-by-%s"\n'
+                  '%s'
+                  'cp "$d/VERSION" "%s/usr/local/share/printserver/version"\n'
+                  % (tag, root, root, tag, "exit 3\n" if broken else "", root)).encode()
         for name, data in (("printserver-%s/deploy/install.sh" % tag, script), ("printserver-%s/VERSION" % tag, (tag + "\n").encode())):
             info = tarfile.TarInfo(name)
             info.size = len(data)
@@ -136,95 +208,214 @@ def release_tarball(tag, marker):
 
 
 class PretendGitHub(http.server.BaseHTTPRequestHandler):
+    """github.com: /releases/latest redirects to the tag, assets are downloads."""
     files = {}
-    seen_auth = []
+    latest = None
+    seen = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_HEAD(self):
+        self.answer(head=True)
+
+    def do_GET(self):
+        self.answer()
+
+    def answer(self, head=False):
+        PretendGitHub.seen.append(self.path)
+        if self.path == "/o/r/releases/latest" and self.latest:
+            self.send_response(302)
+            self.send_header("Location", "https://github.com/o/r/releases/tag/%s" % self.latest)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = self.files.get(self.path)
+        self.send_response(200 if body is not None else 404)
+        self.send_header("Content-Length", str(len(body or b"")))
+        self.end_headers()
+        if not head:
+            self.wfile.write(body or b"")
+
+
+class Health(http.server.BaseHTTPRequestHandler):
+    """The admin page's /health, answering with whatever version is installed."""
+    version_file = ""
 
     def log_message(self, *a):
         pass
 
     def do_GET(self):
-        PretendGitHub.seen_auth.append((self.path, self.headers.get("Authorization")))
-        body = self.files.get(self.path)
-        self.send_response(200 if body is not None else 404)
+        with open(self.version_file) as f:
+            body = json.dumps({"ok": True, "version": f.read().strip()}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body or b"")
+        self.wfile.write(body)
 
 
 class Updater(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        d = self.tmp.name
+        d = self.root = self.tmp.name
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PretendGitHub)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        base = "http://127.0.0.1:%d" % self.server.server_address[1]
-        update.API, update.DOWNLOADS = base + "/api", base + "/dl"
-        update.STATE, update.SHARE = os.path.join(d, "state"), os.path.join(d, "share")
-        update.STATUS_FILE = os.path.join(update.STATE, "update-status.json")
-        os.makedirs(update.STATE)
-        os.makedirs(update.SHARE)
-        self.version_file = os.path.join(update.SHARE, "version")
-        with open(self.version_file, "w") as f:
+        self.health = None
+        self.saved = {k: getattr(update, k) for k in ("DOWNLOADS", "STATE", "SHARE", "ETC", "CACHE", "ROOT",
+                                                      "CONFIG_DIR", "STATUS_DIR", "STATUS_FILE", "HEALTH_URLS", "healthy")}
+        update.DOWNLOADS = "http://127.0.0.1:%d" % self.server.server_address[1]
+        update.ROOT = d
+        update.ETC, update.STATE = d + "/etc/printserver", d + "/var/lib/printserver"
+        update.SHARE, update.CACHE = d + "/usr/local/share/printserver", d + "/var/cache/printserver-update"
+        update.CONFIG_DIR, update.STATUS_DIR = update.STATE + "/update-config", update.STATE + "/update-status"
+        update.STATUS_FILE = update.STATUS_DIR + "/status.json"
+        for p in (update.ETC, update.CONFIG_DIR, update.SHARE, d + "/usr/local/lib/printserver", d + "/etc/cups", d + "/bin"):
+            os.makedirs(p)
+        with open(update.SHARE + "/version", "w") as f:
             f.write("v0.0.0\n")
-        PretendGitHub.files, PretendGitHub.seen_auth = {}, []
+        with open(d + "/usr/local/lib/printserver/program", "w") as f:
+            f.write("v0.0.0\n")
+        with open(d + "/etc/cups/printers.conf", "w") as f:
+            f.write("<Printer office>\n")
+        with open(update.ETC + "/update-repo", "w") as f:
+            f.write("o/r\n")
+        # systemctl that only says what it was asked
+        with open(d + "/bin/systemctl", "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "%s/systemctl.log"\n' % d)
+        os.chmod(d + "/bin/systemctl", 0o755)
+        self.old_path = os.environ["PATH"]
+        os.environ["PATH"] = d + "/bin:" + self.old_path
+        Health.version_file = update.SHARE + "/version"
+        self.start_health()
+        real_healthy = update.healthy
+        update.healthy = lambda version: real_healthy(version, tries=3, pause=0.1)
+        PretendGitHub.files, PretendGitHub.latest, PretendGitHub.seen = {}, None, []
+
+    def start_health(self):
+        self.health = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health)
+        threading.Thread(target=self.health.serve_forever, daemon=True).start()
+        update.HEALTH_URLS = ["http://127.0.0.1:%d/health" % self.health.server_address[1]]
+
+    def stop_health(self):
+        self.health.shutdown()
+        self.health.server_close()
+        self.health = None
 
     def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(update, k, v)
+        os.environ["PATH"] = self.old_path
         self.server.shutdown()
         self.server.server_close()
+        if self.health:
+            self.stop_health()
         self.tmp.cleanup()
 
-    def publish(self, tag, tarball=None, sums=None):
-        tarball = tarball if tarball is not None else release_tarball(tag, self.version_file)
+    def publish(self, tag, tarball=None, sums=None, broken=False):
+        tarball = tarball if tarball is not None else release_tarball(tag, self.root, broken)
         name = "printserver-%s.tar.gz" % tag
         if sums is None:
             sums = "%s  %s\n" % (hashlib.sha256(tarball).hexdigest(), name)
+        PretendGitHub.latest = tag
         PretendGitHub.files = {
-            "/api/repos/o/r/releases/latest": json.dumps({"tag_name": tag}).encode(),
-            "/dl/o/r/releases/download/%s/%s" % (tag, name): tarball,
-            "/dl/o/r/releases/download/%s/SHA256SUMS" % tag: sums.encode(),
+            "/o/r/releases/download/%s/%s" % (tag, name): tarball,
+            "/o/r/releases/download/%s/SHA256SUMS" % tag: sums.encode(),
         }
 
     def status(self):
         with open(update.STATUS_FILE) as f:
             return json.load(f)
 
-    def test_check_installs_nothing(self):
+    def program(self):
+        with open(self.root + "/usr/local/lib/printserver/program") as f:
+            return f.read().strip()
+
+    def ask(self, what="run-now", value=""):
+        with open(os.path.join(update.CONFIG_DIR, what), "w") as f:
+            f.write(value)
+
+    def test_nothing_asked_only_looks_once_a_day(self):
         self.publish("v0.1.0")
-        self.assertEqual(update.check("o/r", None), ("v0.0.0", "v0.1.0", True))
+        update.run("o/r")
         self.assertEqual(self.status()["state"], "available")
         self.assertEqual(update.installed_version(), "v0.0.0")
-        self.assertEqual(len(PretendGitHub.seen_auth), 1)  # asked the API only, downloaded nothing
+        self.assertEqual(PretendGitHub.seen, ["/o/r/releases/latest"])  # asked, downloaded nothing
+        update.run("o/r")
+        self.assertEqual(len(PretendGitHub.seen), 1)  # not again the same day
 
-    def test_install(self):
+    def test_run_now_installs_and_is_used_up(self):
         self.publish("v0.1.0")
-        update.install("o/r", "secret-token")
-        self.assertEqual(update.installed_version(), "v0.1.0")
-        self.assertEqual(self.status()["state"], "current")
-        self.assertEqual(os.listdir(update.STATE), ["update-status.json"])  # the download was cleaned up
-        # The token went to the API, never to the download host.
-        for path, auth in PretendGitHub.seen_auth:
-            self.assertEqual(auth, "Bearer secret-token" if path.startswith("/api/") else None)
+        self.ask()
+        update.run("o/r")
+        self.assertEqual((update.installed_version(), self.program()), ("v0.1.0", "v0.1.0"))
+        self.assertFalse(os.path.exists(update.CONFIG_DIR + "/run-now"))
+        s = self.status()
+        self.assertEqual((s["state"], s["installed"], s["previous"]), ("ok", "v0.1.0", "v0.0.0"))
+        self.assertEqual(sorted(os.listdir(update.CACHE)), ["backup-before-v0.1.0.tar.gz", "previous.tar.gz"])
+        with tarfile.open(update.CACHE + "/backup-before-v0.1.0.tar.gz") as t:
+            self.assertIn("etc/cups/printers.conf", t.getnames())
+        with open(self.root + "/systemctl.log") as f:
+            self.assertIn("restart printserver-admin.service", f.read())
+        # a second request: up to date, nothing downloaded
+        PretendGitHub.seen = []
+        self.ask()
+        update.run("o/r")
+        self.assertEqual(self.status()["state"], "ok")
+        self.assertIn("Up to date", self.status()["message"])
+        self.assertEqual(PretendGitHub.seen, ["/o/r/releases/latest"])
 
-    def test_up_to_date(self):
-        self.publish("v0.0.0")
-        update.install("o/r", None)
-        self.assertEqual(self.status()["state"], "current")
-        self.assertEqual(len(PretendGitHub.seen_auth), 1)
+    def test_rolls_back_when_the_page_does_not_answer(self):
+        self.publish("v0.1.0")
+        self.stop_health()
+        self.ask()
+        with self.assertRaisesRegex(update.UpdateError, "did not start correctly; v0.0.0 was put back"):
+            update.run("o/r")
+        self.assertEqual((update.installed_version(), self.program()), ("v0.0.0", "v0.0.0"))
+        self.assertFalse(os.path.exists(self.root + "/usr/local/lib/printserver/added-by-v0.1.0"))
+
+    def test_rolls_back_a_failed_installer(self):
+        self.publish("v0.1.0", broken=True)
+        self.ask()
+        with self.assertRaisesRegex(update.UpdateError, "installer of v0.1.0 failed"):
+            update.run("o/r")
+        self.assertEqual(self.program(), "v0.0.0")
 
     def test_bad_checksum_installs_nothing(self):
         self.publish("v0.1.0", sums="%s  printserver-v0.1.0.tar.gz\n" % ("0" * 64))
-        with self.assertRaises(update.UpdateError):
-            update.install("o/r", None)
+        self.ask()
+        with self.assertRaisesRegex(update.UpdateError, "checksum"):
+            update.run("o/r")
         self.assertEqual(update.installed_version(), "v0.0.0")
+        self.assertFalse(os.path.exists(update.CACHE + "/previous.tar.gz"))  # stopped before anything was touched
 
     def test_release_without_tarball(self):
         self.publish("v0.1.0", sums="%s  something-else\n" % ("0" * 64))
         with self.assertRaisesRegex(update.UpdateError, "no printserver-v0.1.0.tar.gz"):
-            update.install("o/r", None)
+            update.install("o/r")
 
     def test_no_release(self):
         with self.assertRaisesRegex(update.UpdateError, "no published release"):
-            update.check("o/r", None)
+            update.check("o/r")
 
+    def test_automatic_only_when_on_and_once_a_day(self):
+        self.publish("v0.1.0")
+        self.ask("auto", "yes")  # only the exact word "on" counts
+        update.run("o/r")
+        self.assertEqual(update.installed_version(), "v0.0.0")
+        os.remove(update.STATUS_FILE)
+        self.ask("auto", "on")
+        update.run("o/r")
+        self.assertEqual(update.installed_version(), "v0.1.0")
+        self.publish("v0.2.0")
+        update.run("o/r")  # the same day: not again
+        self.assertEqual(update.installed_version(), "v0.1.0")
+
+    def test_repository_comes_from_roots_file(self):
+        self.assertEqual(update.repository(), "o/r")
+        with open(update.ETC + "/update-repo", "w") as f:
+            f.write("../../evil\n")
+        with self.assertRaises(update.UpdateError):
+            update.repository()
 
 
 import printserver_raven as raven  # noqa: E402

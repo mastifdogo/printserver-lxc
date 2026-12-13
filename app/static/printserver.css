@@ -1,0 +1,24 @@
+/* The print server's few additions to app.css (Ledger's look): layout only,
+   colours from app.css's variables. */
+[hidden] { display: none !important; }
+h2.first { margin-top: 0; }
+form.stack { display: flex; flex-direction: column; gap: 0.75rem; }
+form.stack h2 { margin: 0; }
+form.stack select { width: 100%; }
+td .actions { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+td .badge { margin: 0 0.25rem 0.15rem 0; }
+td .sub { display: block; overflow-wrap: anywhere; }
+.badges .badge { margin: 0 0.25rem 0.25rem 0; }
+pre.log {
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 0.6rem 0.8rem; overflow: auto; max-height: 20rem; white-space: pre-wrap; word-break: break-word; font-size: 0.85rem;
+}
+img.scan { max-width: 100%; border: 1px solid var(--border); border-radius: var(--radius); }
+ol.steps { margin: 0.5rem 0; padding-left: 1.4rem; color: var(--muted); }
+ol.steps li.done { color: var(--ok); }
+ol.steps li.next { color: var(--text); font-weight: 600; }
+.copy { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.copy .mono { overflow-wrap: anywhere; user-select: all; }
+.card .toolbar button { white-space: normal; text-align: left; }
+/* On a phone a list scrolls sideways (table-wrap) rather than squeezing its first column. */
+td:first-child { min-width: 12rem; }

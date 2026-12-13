@@ -4,9 +4,10 @@
 # LAN) and Tailscale (installed, not logged in).
 #
 # Run as root on Debian or Ubuntu, with network access:
-#   apt install mmdebstrap zstd git curl
+#   apt install mmdebstrap zstd git curl gpg
 #   make release VERSION=v1.0.0
 #   sudo deploy/lxc-template/build-lxc-template.sh --release dist/printserver-v1.0.0.tar.gz
+#   python3 deploy/lxc-template/check-template.py dist/debian-13-printserver_v1.0.0_amd64.tar.zst
 #
 # The template holds no secrets: SSH host keys, machine-id, TLS keys and the
 # admin password are made by each new container at first boot
@@ -44,8 +45,15 @@ REQUIRE=(
 	usr/local/sbin/printserver-admin usr/local/sbin/printserver-update
 	usr/local/lib/printserver/printserver_admin.py usr/local/lib/printserver/static/index.html
 	etc/systemd/system/printserver-firstboot.service etc/systemd/system/printserver-admin.service
-	etc/systemd/system/printserver-update-check.timer usr/local/share/printserver/version
+	etc/systemd/system/printserver-update.service etc/systemd/system/printserver-update.timer
+	etc/systemd/system/printserver-update.path etc/printserver/update-repo
+	var/lib/printserver/update-config usr/local/share/printserver/version
 )
+# Run once inside the finished image, before it is packed: the admin page's and
+# the updater's code load with the image's Python, and SANE answers.
+SMOKE_TEST='cd /tmp && python3 -c "import sys; sys.path.insert(0, \"/usr/local/lib/printserver\"); import printserver_admin, printserver_update, printserver_raven" && scanimage --version'
+# Tailscale's package signing key. The build stops if the downloaded key isn't this one.
+TAILSCALE_KEY_FPR=2596A99EAAB33821893C0A79458CA832957F5868
 
 SUITE=trixie # Debian 13
 ARCH=amd64
@@ -82,8 +90,8 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(id -u)" -eq 0 ] || die "run as root (mmdebstrap runs the install inside the image)"
-for tool in mmdebstrap zstd git curl; do
-	command -v "$tool" >/dev/null || die "$tool not found: apt install mmdebstrap zstd git curl"
+for tool in mmdebstrap zstd git curl gpg; do
+	command -v "$tool" >/dev/null || die "$tool not found: apt install mmdebstrap zstd git curl gpg"
 done
 [ -f "$RELEASE" ] || die "--release FILE is required (make release VERSION=v1.2.3)"
 [ -n "$VERSION" ] || VERSION=$(basename "$RELEASE" | sed -n 's/^printserver-\(.*\)\.tar\.gz$/\1/p')
@@ -116,9 +124,9 @@ ts_key="$work/tailscale-archive-keyring.gpg"
 curl -fsSL --retry 5 --retry-all-errors --max-time 120 \
 	"https://pkgs.tailscale.com/stable/debian/$SUITE.noarmor.gpg" -o "$ts_key"
 [ -s "$ts_key" ] || die "Tailscale's key came back empty"
-if command -v gpg >/dev/null; then
-	gpg --show-keys "$ts_key" 2>/dev/null | grep -qi tailscale || die "the file from pkgs.tailscale.com is not Tailscale's key"
-fi
+command -v gpg >/dev/null || die "gpg not found: apt install gpg (to check Tailscale's key)"
+gpg --show-keys --with-colons "$ts_key" 2>/dev/null | grep -q "^fpr:::::::::$TAILSCALE_KEY_FPR:" ||
+	die "the key from pkgs.tailscale.com is not Tailscale's ($TAILSCALE_KEY_FPR); if Tailscale changed its key, check the new one and update TAILSCALE_KEY_FPR"
 
 [ -n "$AIRSANE_REF" ] || AIRSANE_REF=$(cat "$stage/deploy/airsane/COMMIT")
 log "fetching AirSane ($AIRSANE_REF)"
@@ -139,7 +147,8 @@ cat >"$work/customize.sh" <<CUSTOMIZE
 set -eu
 root=\$1
 in_root() { chroot "\$root" env DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 "\$@"; }
-need() { [ -e "\$root/\$1" ] || { echo "the image is missing /\$1" >&2; exit 1; }; }
+# From inside the image: a path through an absolute symlink means what it will mean in the container.
+need() { in_root test -e "/\$1" || { echo "the image is missing /\$1" >&2; exit 1; }; }
 
 # Name resolution for the installs below, and no service may start in the image.
 made_resolv=0
@@ -194,7 +203,7 @@ if [ -e "$stage/deploy/raven/prebuilt/version" ]; then
 		{ echo "the Raven Compact backend is not in place" >&2; exit 1; }
 	in_root dpkg-divert --list | grep -q libsane-avision || { echo "the avision backend is not diverted" >&2; exit 1; }
 fi
-for u in printserver-firstboot.service printserver-admin.service printserver-update-check.timer ipp-usb-standalone.service; do
+for u in printserver-firstboot.service printserver-admin.service printserver-update.timer printserver-update.path ipp-usb-standalone.service; do
 	in_root systemctl is-enabled "\$u" >/dev/null || { echo "\$u is not enabled in the image" >&2; exit 1; }
 done
 
@@ -210,11 +219,13 @@ MOTD
 
 # What a person finds missing only on their own server: check it now.
 for f in ${REQUIRE[*]}; do need "\$f"; done
+in_root sh -c '$SMOKE_TEST' >/dev/null || { echo "the smoke test failed inside the image" >&2; exit 1; }
 
 # Nothing that must be unique per container, and no caches.
 rm -f "\$root"/etc/ssh/ssh_host_*
 rm -f "\$root/etc/ssl/private/ssl-cert-snakeoil.key" "\$root/etc/ssl/certs/ssl-cert-snakeoil.pem"
-rm -rf "\$root"/etc/cups/ssl/* "\$root"/var/lib/tailscale/* "\$root/etc/printserver/admin.hash"
+rm -rf "\$root"/etc/cups/ssl/* "\$root"/var/lib/tailscale/* "\$root/etc/printserver/admin.hash" "\$root/etc/printserver/must-change-password"
+rm -rf "\$root"/var/lib/printserver/update-config/* "\$root"/var/lib/printserver/update-status/* "\$root"/var/cache/printserver-update/*
 find "\$root/usr/local/lib/$APP" -name __pycache__ -prune -exec rm -rf {} +
 : >"\$root/etc/machine-id"
 rm -f "\$root/var/lib/dbus/machine-id" "\$root/etc/hostname"
@@ -242,6 +253,6 @@ echo "$airsane_commit" >"$OUT_DIR/airsane-commit"
 log "template written: $output ($(du -h "$output" | cut -f1))"
 cat <<NEXT
 
-Check it:    python3 deploy/lxc-template/check-template.py $output
+Check it:    python3 deploy/lxc-template/check-template.py $output --require usr/sbin/cupsd --require usr/local/sbin/printserver-update
 Use it:      copy to /var/lib/vz/template/cache/ on the Proxmox host; see README.md
 NEXT

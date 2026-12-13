@@ -25,6 +25,22 @@ command -v python3 >/dev/null 2>&1 || { echo "install.sh: python3 could not be i
 
 install -d "$share" /var/lib/printserver
 install -d -m 0755 /etc/printserver
+# The updater: what the admin page asks for, what the updater says back, and
+# its root-only downloads and copies (printserver_update.py).
+install -d -m 0750 /var/lib/printserver/update-config /var/lib/printserver/update-status
+install -d -m 0700 /var/cache/printserver-update
+# Where updates come from: root's file, never something the page writes.
+# PRINTSERVER_UPDATE_REPO=owner/name sh deploy/install.sh changes it (a fork).
+repo=${PRINTSERVER_UPDATE_REPO:-}
+if [ -z "$repo" ] && [ ! -s /etc/printserver/update-repo ]; then
+	repo=$(sed -n 's/^REPO=//p' /etc/printserver/printserver.env 2>/dev/null | tr -d "\"' " | tail -n1)
+	repo=${repo:-mastifdogo/printserver-lxc}
+fi
+if [ -n "$repo" ]; then
+	echo "$repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || { echo "install.sh: '$repo' is not owner/name" >&2; exit 1; }
+	echo "$repo" >/etc/printserver/update-repo
+	chmod 0644 /etc/printserver/update-repo
+fi
 first_install=1
 [ -f /etc/systemd/system/printserver-admin.service ] && first_install=0
 
@@ -48,8 +64,15 @@ install -m 0755 "$dep/files/printserver-status" /usr/local/bin/printserver-statu
 install -m 0755 "$dep/lxc-template/printserver-firstboot.sh" /usr/local/sbin/printserver-firstboot
 
 # Units.
-for unit in printserver-admin.service printserver-update.service printserver-update-check.service \
-	printserver-update-check.timer ipp-usb-standalone.service; do
+# Older releases had a separate unit that only looked for updates; printserver-update.timer does that now.
+if [ -e /etc/systemd/system/printserver-update-check.timer ]; then
+	systemctl disable --now printserver-update-check.timer >/dev/null 2>&1 || true
+	rm -f /etc/systemd/system/printserver-update-check.timer /etc/systemd/system/printserver-update-check.service \
+		/etc/systemd/system/timers.target.wants/printserver-update-check.timer
+	rm -f /var/lib/printserver/update-status.json
+fi
+for unit in printserver-admin.service printserver-update.service printserver-update.timer \
+	printserver-update.path ipp-usb-standalone.service; do
 	install -m 0644 "$dep/files/$unit" "/etc/systemd/system/$unit"
 done
 install -m 0644 "$dep/lxc-template/printserver-firstboot.service" /etc/systemd/system/printserver-firstboot.service
@@ -116,33 +139,29 @@ if [ -f "$air" ] && [ -x /usr/local/bin/airsaned ]; then
 	fi
 fi
 
-if [ ! -f /etc/printserver/printserver.env ]; then
-	(umask 077 && cat >/etc/printserver/printserver.env <<'ENV'
-# Settings for the print server's updater. All optional.
-# A GitHub token, only needed if the update check says GitHub's hourly limit is used up:
-#GITHUB_TOKEN=
-ENV
-	)
-fi
-
 # A container made before the admin page existed: give the page the
 # password first boot made.
 if [ ! -s /etc/printserver/admin.hash ] && [ -s /root/printserver-admin-password ] && id admin >/dev/null 2>&1; then
 	log "setting the admin page's password from /root/printserver-admin-password"
-	/usr/local/sbin/printserver-admin set-password --keep-file </root/printserver-admin-password
+	/usr/local/sbin/printserver-admin set-password --keep-file --must-change </root/printserver-admin-password
+fi
+# The generated password is still the one in use (its file goes when the
+# admin chooses their own): the next sign-in asks them to choose.
+if [ -s /etc/printserver/admin.hash ] && [ -s /root/printserver-admin-password ]; then
+	touch /etc/printserver/must-change-password
 fi
 
 [ -f "$src/VERSION" ] && install -m 0644 "$src/VERSION" "$share/version"
 
-systemctl enable printserver-firstboot.service printserver-admin.service printserver-update-check.timer \
-	ipp-usb-standalone.service >/dev/null 2>&1 || true
+systemctl enable printserver-firstboot.service printserver-admin.service printserver-update.timer \
+	printserver-update.path ipp-usb-standalone.service >/dev/null 2>&1 || true
 
 if [ -d /run/systemd/system ]; then
 	systemctl daemon-reload
-	systemctl start printserver-update-check.timer || true
+	systemctl start printserver-update.timer printserver-update.path || true
 	[ "$first_install" = 1 ] && ! grep -q 'Admin page' /etc/motd 2>/dev/null && sed -i 's|^  What the server sees:|  Admin page: https://<address>/        same login\n  What the server sees:|' /etc/motd 2>/dev/null || true
 	systemctl try-restart airsaned.service || true
-	# Last: the admin page may be what started this update.
+	# Last. (The updater restarts it as well, and waits for it to answer.)
 	systemctl restart --no-block printserver-admin.service
 fi
 log "installed $(cat "$share/version" 2>/dev/null || echo '(no version)')"

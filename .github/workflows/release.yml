@@ -1,26 +1,51 @@
-# Builds the print server's Proxmox LXC template and publishes it as a
-# GitHub Release.
+# Publishes a release of the print server, and rebuilds its Proxmox LXC
+# template when the release raises the middle (or first) number.
 #
-# Run it by pushing a version tag (git tag v1.2.3 && git push origin v1.2.3),
-# or from the Actions tab: Release → Run workflow → enter a tag (it is created
-# on the selected branch's latest commit).
+# Run it from the Actions tab (Release → Run workflow → a tag such as v1.2.3;
+# the tag is created on the selected branch's latest commit), through the API
+#   gh api -X POST repos/OWNER/REPO/actions/workflows/release.yml/dispatches \
+#     -f ref=main -f 'inputs[tag]=v1.2.3'
+# by pushing a tag (git tag v1.2.3 && git push origin v1.2.3), or by pushing
+# a branch named release/v1.2.3 (release-template/v1.2.3 also rebuilds the
+# template) that points at a commit on main.
 #
 # Release assets:
-#   debian-13-printserver_<tag>_amd64.tar.zst    Proxmox CT template
-#   printserver-<tag>.tar.gz                     what a running server's "Install update" installs
-#   pve-printserver-setup.sh                     run once on the Proxmox host
+#   printserver-<tag>.tar.gz     what a running server's updater installs (with the
+#                                Raven Compact driver and the patched AirSane built in)
+#   pve-printserver-setup.sh     run once on the Proxmox host
 #   SHA256SUMS
+#
+# The CT template is NOT rebuilt for every release. It lives in one fixed
+# release, `lxc-template`, under a name that never changes
+# (debian-13-printserver_amd64.tar.zst), so its download link never changes,
+# and a container made from it installs the latest release on its first boot
+# (printserver-update). It is rebuilt when a release raises the middle (or
+# first) number, e.g. v0.2.1 -> v0.3.0, not for fixes or pre-releases. Tick
+# "Rebuild the LXC template" for a fix that changes the image itself (the
+# build script, its packages, the Debian release).
+#
+# The admin page has no separate build, and an update of it is the same quick
+# full update as any other, so there are no pages-only releases.
 name: Release
 
 on:
   push:
     tags: ['v*']
+    # A release asked for by pushing a branch, for where a tag cannot be
+    # pushed and the workflow cannot be run (a Claude cloud session can push
+    # branches only). The workflow deletes the branch when it is done.
+    branches: ['release/v*', 'release-template/v*']
   workflow_dispatch:
     inputs:
       tag:
         description: 'Release tag to create, e.g. v1.2.3 (a tag with a suffix, such as v1.2.3-rc.1, is published as a pre-release)'
         required: true
         type: string
+      template:
+        description: 'Rebuild the LXC template even if this release does not raise the middle number (it is rebuilt automatically when it does)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write # create the release and upload assets
@@ -31,13 +56,38 @@ concurrency:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
     env:
-      VERSION: ${{ inputs.tag || github.ref_name }}
-      SUITE: trixie # the Debian release the template is built on
+      SUITE: trixie # Debian 13: the template, and the drivers built for it
+      TEMPLATE_TAG: lxc-template
+      TEMPLATE_FILE: debian-13-printserver_amd64.tar.zst
     steps:
       - uses: actions/checkout@v4
+
+      - name: Work out the tag
+        # From the form, the pushed tag, or the name of a pushed release branch.
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/heads/release/*) version=${GITHUB_REF#refs/heads/release/} ;;
+            refs/heads/release-template/*) version=${GITHUB_REF#refs/heads/release-template/} ;;
+            *) version=${INPUT_TAG:-$GITHUB_REF_NAME} ;;
+          esac
+          echo "Releasing $version from $GITHUB_REF at $GITHUB_SHA"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/heads/release* ]]; then
+            # Only what is already on main is released this way.
+            default=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+            where=$(gh api "repos/$GITHUB_REPOSITORY/compare/$default...$GITHUB_SHA" --jq .status)
+            if [ "$where" != identical ] && [ "$where" != behind ]; then
+              echo "::error::$GITHUB_REF_NAME points at a commit that is not on $default ($where). Push the work to $default first."
+              exit 1
+            fi
+          fi
 
       - name: Check the tag
         run: |
@@ -46,11 +96,41 @@ jobs:
             exit 1
           fi
 
+      - name: Find the release before this one
+        # The newest earlier vX.Y.Z tag (pre-releases don't count), or nothing.
+        run: |
+          set -euo pipefail
+          prev=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "$VERSION" | sort -V | tail -n 1 || true)
+          echo "Release before this one: ${prev:-none}"
+          echo "PREV=$prev" >> "$GITHUB_ENV"
+
+      - name: Decide whether to rebuild the LXC template
+        id: template
+        # When asked, or when this release raises the middle (or first) number
+        # over the release before it. Pre-releases only when asked.
+        env:
+          ASKED: ${{ (inputs.template || startsWith(github.ref, 'refs/heads/release-template/')) && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          build=$ASKED
+          if [ "$build" != true ] && [[ "$VERSION" != *-* ]]; then
+            if [ -z "$PREV" ]; then
+              build=true
+            else
+              minor() { echo "$1" | sed -E 's/^v([0-9]+)\.([0-9]+)\..*/\1 \2/'; }
+              read -r nmaj nmin < <(minor "$VERSION")
+              read -r pmaj pmin < <(minor "$PREV")
+              if (( nmaj > pmaj || (nmaj == pmaj && nmin > pmin) )); then build=true; fi
+            fi
+          fi
+          echo "Rebuild the LXC template: $build"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
       - name: Test
         run: |
           make test
-          shellcheck -S warning deploy/lxc-template/build-lxc-template.sh deploy/lxc-template/printserver-firstboot.sh \
-            deploy/install.sh deploy/files/printserver-status deploy/host/pve-printserver-setup.sh
+          make lint
 
       - name: Build the Raven Compact scanner backend
         # SANE's avision backend with the Raven Compact added, built inside the
@@ -74,132 +154,74 @@ jobs:
         run: make release VERSION="$VERSION" # → dist/printserver-$VERSION.tar.gz
 
       - name: Install image build tools
-        # mmdebstrap and Debian's archive keyring come straight from Debian's
-        # servers, checksummed. The runner's own (Ubuntu) keyring doesn't know
-        # a new Debian release's signing keys, so the keyring is taken from
-        # the release being built.
+        if: steps.template.outputs.build == 'true'
+        # mmdebstrap and the TARGET suite's archive keyring come straight from
+        # Debian's servers, checksummed. The runner's own (Ubuntu) keyring
+        # doesn't know a new Debian release's signing keys.
         timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          work=$(mktemp -d)
-          get() { curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 "$1" -o "$2"; }
-          get "https://deb.debian.org/debian/dists/$SUITE/main/binary-all/Packages.xz" "$work/Packages.xz"
-          for pkg in debian-archive-keyring mmdebstrap; do
-            read -r file sum < <(xz -dc "$work/Packages.xz" | awk -v p="$pkg" '
-              $1 == "Package:" { hit = ($2 == p) }
-              hit && $1 == "Filename:" { f = $2 }
-              hit && $1 == "SHA256:" { s = $2 }
-              hit && f && s { print f, s; exit }') || true
-            [ -n "$file" ] || { echo "::error::$pkg not found on deb.debian.org"; exit 1; }
-            get "https://deb.debian.org/debian/$file" "$work/$pkg.deb"
-            echo "$sum  $work/$pkg.deb" | sha256sum -c -
-          done
-          # Its dependencies (perl, apt) are already on the runner.
-          sudo dpkg -i --force-depends "$work/debian-archive-keyring.deb" "$work/mmdebstrap.deb"
-          command -v zstd >/dev/null
-          mmdebstrap --version
+        run: deploy/lxc-template/ci-install-build-tools.sh "$SUITE"
 
       - name: Build the LXC template
+        if: steps.template.outputs.build == 'true'
         run: |
-          sudo deploy/lxc-template/build-lxc-template.sh --release "dist/printserver-$VERSION.tar.gz"
+          set -euo pipefail
+          mkdir -p dist/template
+          sudo deploy/lxc-template/build-lxc-template.sh --release "dist/printserver-$VERSION.tar.gz" --out dist/template
           sudo chown -R "$(id -u):$(id -g)" dist
 
       - name: Check the template
         # Catches an image nobody could log in to, or one with shared secrets,
         # before it is published.
+        if: steps.template.outputs.build == 'true'
         run: |
           pip install --quiet zstandard
-          python3 deploy/lxc-template/check-template.py dist/debian-*-printserver_"$VERSION"_amd64.tar.zst \
+          python3 deploy/lxc-template/check-template.py dist/template/debian-*-printserver_"$VERSION"_amd64.tar.zst \
             --require usr/sbin/cupsd --require usr/local/bin/airsaned --require usr/sbin/tailscaled \
             --require usr/sbin/ipp-usb --require usr/local/sbin/printserver-firstboot \
             --require usr/local/sbin/printserver-admin --require usr/local/sbin/printserver-update
 
       - name: Try first boot in the image
-        # Not a booted container: it unpacks the template, runs the first-boot
-        # script inside it, then starts the admin page there and logs in.
+        # Not a booted container: the first-boot script and the admin page, run inside it.
+        if: steps.template.outputs.build == 'true'
+        run: sudo deploy/lxc-template/test-firstboot.sh dist/template/debian-*-printserver_"$VERSION"_amd64.tar.zst "$VERSION" --drivers
+
+      - name: Name the template for the fixed release
+        # The same file name every time, so its download URL never changes.
+        if: steps.template.outputs.build == 'true'
         run: |
-          set -euo pipefail
-          mkdir rootfs
-          sudo tar --zstd -xpf dist/debian-*-printserver_"$VERSION"_amd64.tar.zst -C rootfs
-          sudo mkdir -p rootfs/dev rootfs/proc
-          sudo mount --bind /dev rootfs/dev
-          sudo mount -t proc proc rootfs/proc
-          trap 'sudo umount rootfs/proc rootfs/dev' EXIT
-          sudo chroot rootfs /usr/local/sbin/printserver-firstboot
-          sudo chroot rootfs /usr/local/sbin/printserver-firstboot | grep -q 'already provisioned'
-          sudo chroot rootfs sh -euc '
-            id admin | grep -q lpadmin
-            [ "$(stat -c %a /root/printserver-admin-password)" = 600 ]
-            [ -s /etc/ssh/ssh_host_ed25519_key ]
-            grep -q "Admin page: https" /etc/motd && grep -q "/root/printserver-admin-password" /etc/motd
-            cupsd -t
-            ! ldd /usr/local/bin/airsaned | grep "not found"
-            grep -q "= all" /etc/ipp-usb/ipp-usb.conf
-            cat /usr/lib/systemd/system/airsaned.service /etc/default/airsane 2>/dev/null || true
-            for u in printserver-firstboot printserver-admin printserver-update-check.timer cups avahi-daemon airsaned ipp-usb-standalone tailscaled ssh; do
-              printf "%s: " "$u"; systemctl is-enabled "$u"
-            done
-            [ "$(stat -c %a /etc/printserver/admin.hash)" = 600 ]
-            [ "$(cat /usr/local/share/printserver/version)" = "$0" ]
-            cat /usr/local/share/printserver/raven-backend /usr/local/share/printserver/airsane
-            grep -qa "image height was unknown" /usr/local/bin/airsaned
-            # Only the rebuilt avision backend, as the calibration uses it. (All backends
-            # together need the D-Bus daemon, which an unpacked image does not run.)
-            SANE_CONFIG_DIR=/usr/local/share/printserver/raven-sane.d scanimage -L
-            python3 /usr/local/lib/printserver/raven/make-flatfield.py --help >/dev/null
-            dpkg-query -W cups tailscale ipp-usb sane-airscan python3
-          ' "$VERSION"
-          # The admin page, over HTTPS with the certificate first boot made.
-          sudo chroot rootfs env PRINTSERVER_HTTPS_PORT=8443 PRINTSERVER_HTTP_PORT=8480 /usr/local/sbin/printserver-admin serve &
-          for _ in $(seq 1 20); do curl -ksf -o /dev/null https://localhost:8443/ && break; sleep 1; done
-          pw=$(sudo cat rootfs/root/printserver-admin-password)
-          curl -ksf https://localhost:8443/ | grep -q "<title>Print server</title>"
-          curl -ksf https://localhost:8443/app.js >/dev/null
-          [ "$(curl -ks -o /dev/null -w "%{http_code}" https://localhost:8443/api/state)" = 401 ]
-          [ "$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" http://localhost:8480/)" = "301 https://localhost:8443/" ]
-          [ "$(curl -ks -o /dev/null -w "%{http_code}" -H "Content-Type: application/json" -d '{"password":"wrong"}' https://localhost:8443/api/login)" = 401 ]
-          curl -ksf -c jar -H "Content-Type: application/json" -d "{\"password\":\"$pw\"}" https://localhost:8443/api/login
-          curl -ksf -b jar https://localhost:8443/api/state | tee state.json | python3 -m json.tool
-          python3 -c 'import json,sys; s=json.load(open("state.json")); assert s["update"]["installed"]==sys.argv[1] and s["password_file"] is True and s["raven"]["backend"], s' "$VERSION"
-          sudo pkill -f "printserver_admin.py serve"
+          cd dist/template
+          mv debian-*-printserver_"$VERSION"_amd64.tar.zst "$TEMPLATE_FILE"
+          cp ../../deploy/host/pve-printserver-setup.sh .
+          sha256sum -- "$TEMPLATE_FILE" pve-printserver-setup.sh > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Checksums
         run: |
           cp deploy/host/pve-printserver-setup.sh dist/
-          cd dist && sha256sum debian-*-printserver_"$VERSION"_amd64.tar.zst "printserver-$VERSION.tar.gz" pve-printserver-setup.sh > SHA256SUMS && cat SHA256SUMS
+          cd dist && sha256sum "printserver-$VERSION.tar.gz" pve-printserver-setup.sh > SHA256SUMS && cat SHA256SUMS
 
       - name: Release notes
         run: |
+          tpl="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TEMPLATE_TAG"
           base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$VERSION"
-          tpl=$(cd dist && ls debian-*-printserver_"$VERSION"_amd64.tar.zst)
-          sum=$(awk -v f="$tpl" '$2 == f { print $1 }' dist/SHA256SUMS)
           cat > notes.md <<EOF
           ## Proxmox LXC template
 
-          On the Proxmox host (the node's shell, as root):
-
-          \`\`\`sh
-          wget -P /var/lib/vz/template/cache $base/$tpl
-          echo "$sum  /var/lib/vz/template/cache/$tpl" | sha256sum -c
-          wget -P /root $base/pve-printserver-setup.sh
-          \`\`\`
-
-          Create an unprivileged container from the template with **nesting**
-          on, then run \`sh /root/pve-printserver-setup.sh <ctid>\` and start the
-          container. The steps are in the
-          [README]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#readme).
+          The container template is not rebuilt for every release: download it from
+          [the LXC template release]($tpl). A container made from it installs this
+          release (or whatever is newest) on its first boot, which needs it to reach
+          github.com. The steps are in the [README]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#readme).
 
           ## A server that is already running
 
-          Open its admin page (\`https://<address>/\`) → Updates → Check now →
-          Install update. A container made from v0.0.0 has no admin page yet;
-          inside it (\`pct enter <ctid>\`), once:
+          Its admin page (\`https://<address>/\`) → **Updates** → **Check now** installs
+          this release; with "Install new releases automatically" ticked it happens by
+          itself overnight. A container made from v0.0.0 has no admin page yet; inside
+          it (\`pct enter <ctid>\`), once:
 
           \`\`\`sh
           cd /tmp && curl -fsSL $base/printserver-$VERSION.tar.gz | tar xz && sh printserver-$VERSION/deploy/install.sh
           \`\`\`
-
-          AirSane built from commit \`$(cat dist/airsane-commit)\`.
           EOF
           cat notes.md
 
@@ -207,7 +229,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=(dist/debian-*-printserver_"$VERSION"_amd64.tar.zst "dist/printserver-$VERSION.tar.gz" dist/pve-printserver-setup.sh dist/SHA256SUMS)
+          assets=("dist/printserver-$VERSION.tar.gz" dist/pve-printserver-setup.sh dist/SHA256SUMS)
           if gh release view "$VERSION" >/dev/null 2>&1; then
             # A re-run: replace the assets, keep the release.
             gh release upload "$VERSION" "${assets[@]}" --clobber
@@ -218,3 +240,57 @@ jobs:
             gh release create "$VERSION" "${assets[@]}" \
               --title "Print server $VERSION" --notes-file notes.md --target "$GITHUB_SHA" "${prerelease[@]}"
           fi
+
+      - name: Publish the LXC template
+        # Into the fixed `lxc-template` release, which must never become the
+        # "latest" release: the updater installs whatever that one is.
+        if: steps.template.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TEMPLATE_TAG/$TEMPLATE_FILE"
+          setup="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TEMPLATE_TAG/pve-printserver-setup.sh"
+          sum=$(awk -v f="$TEMPLATE_FILE" '$2 == f { print $1 }' dist/template/SHA256SUMS)
+          cat > template-notes.md <<NOTES
+          ## Proxmox LXC template (Debian 13)
+
+          This file keeps the same name and URL from one release to the next. It was last
+          built with the print server $VERSION on $(date -u +%Y-%m-%d); a container made from
+          it installs the latest release on its first boot (watch it on the admin page's
+          **Updates** page).
+
+          On the Proxmox host (the node's shell, as root):
+
+          \`\`\`sh
+          wget -O /var/lib/vz/template/cache/$TEMPLATE_FILE $url
+          echo "$sum  /var/lib/vz/template/cache/$TEMPLATE_FILE" | sha256sum -c
+          wget -O /root/pve-printserver-setup.sh $setup
+          \`\`\`
+
+          Or **local → CT Templates → Download from URL** with \`$url\`, hash algorithm
+          **SHA-256** and checksum \`$sum\`.
+
+          Create an unprivileged container from it with **nesting** on, run
+          \`sh /root/pve-printserver-setup.sh <ctid>\` on the host, start the container and
+          open \`https://<container-ip>/\`. Sign in with the password in
+          \`/root/printserver-admin-password\` (\`pct exec <ctid> -- cat /root/printserver-admin-password\`);
+          you are then asked to choose your own. The steps are in the
+          [README]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#readme).
+          NOTES
+          assets=(dist/template/"$TEMPLATE_FILE" dist/template/pve-printserver-setup.sh dist/template/SHA256SUMS)
+          if gh release view "$TEMPLATE_TAG" >/dev/null 2>&1; then
+            gh release upload "$TEMPLATE_TAG" "${assets[@]}" --clobber
+            gh release edit "$TEMPLATE_TAG" --notes-file template-notes.md --latest=false \
+              --title "Print server LXC template (built with $VERSION)"
+          else
+            gh release create "$TEMPLATE_TAG" "${assets[@]}" --latest=false \
+              --title "Print server LXC template (built with $VERSION)" --notes-file template-notes.md --target "$GITHUB_SHA"
+          fi
+
+      - name: Delete the release branch
+        # Whether it worked or not: pushing the same branch again then starts
+        # a new run (a re-run replaces the assets).
+        if: always() && startsWith(github.ref, 'refs/heads/release')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME" || true

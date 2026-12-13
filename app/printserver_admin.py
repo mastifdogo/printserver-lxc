@@ -4,7 +4,9 @@ and updates, behind one password. Python's standard library only.
 
   printserver-admin serve            run the web server (the systemd unit does)
   printserver-admin set-password     read a new admin password from stdin
-  printserver-admin reset-password   make a new random password and print it
+                                     (--must-change: the next sign-in asks for a new one)
+  printserver-admin reset-password   make a new random password and print it; the
+                                     next sign-in asks for a new one
 
 Every program is started with an argument list, never through a shell, and
 names that come from the browser are checked against patterns first.
@@ -31,6 +33,10 @@ ETC = os.environ.get("PRINTSERVER_ETC", "/etc/printserver")
 STATE = os.environ.get("PRINTSERVER_STATE", "/var/lib/printserver")
 SHARE = os.environ.get("PRINTSERVER_SHARE", "/usr/local/share/printserver")
 HASH_FILE = os.path.join(ETC, "admin.hash")
+MUST_CHANGE = os.path.join(ETC, "must-change-password")
+UPDATE_CONFIG = os.path.join(STATE, "update-config")  # what this page asks the updater for
+UPDATE_STATUS = os.path.join(STATE, "update-status", "status.json")  # what the updater says
+MIN_PASSWORD = 4
 PW_FILE = "/root/printserver-admin-password"
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 CERT = "/etc/ssl/certs/ssl-cert-snakeoil.pem"
@@ -83,10 +89,11 @@ def stored_hash():
         return ""
 
 
-def set_password(password, keep_file=False):
-    """The page's password, and the same one for CUPS's own pages."""
-    if len(password) < 8:
-        raise ValueError("the password needs at least 8 characters")
+def set_password(password, keep_file=False, must_change=False):
+    """The page's password, and the same one for CUPS's own pages. must_change: a
+    generated one, which the next sign-in replaces."""
+    if len(password) < MIN_PASSWORD:
+        raise ValueError("the password needs at least %d characters" % MIN_PASSWORD)
     if "\n" in password or ":" in password:
         raise ValueError("the password can't contain a colon or a line break")
     os.makedirs(ETC, mode=0o755, exist_ok=True)
@@ -95,6 +102,13 @@ def set_password(password, keep_file=False):
     with os.fdopen(fd, "w") as f:
         f.write(hash_password(password) + "\n")
     os.replace(tmp, HASH_FILE)
+    if must_change:
+        open(MUST_CHANGE, "a").close()
+    else:
+        try:
+            os.remove(MUST_CHANGE)
+        except OSError:
+            pass
     code, _, err = run(["chpasswd"], stdin="%s:%s\n" % (ADMIN_USER, password))
     if not keep_file:
         try:
@@ -106,7 +120,7 @@ def set_password(password, keep_file=False):
 
 def reset_password():
     password = secrets.token_urlsafe(12)
-    set_password(password, keep_file=True)
+    set_password(password, keep_file=True, must_change=True)
     fd = os.open(PW_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(password + "\n")
@@ -356,15 +370,34 @@ def read_text(path, default=""):
         return default
 
 
+def installed_version():
+    return read_text(os.path.join(SHARE, "version"), "unknown")
+
+
 def update_status():
     try:
-        with open(os.path.join(STATE, "update-status.json")) as f:
+        with open(UPDATE_STATUS) as f:
             status = json.load(f)
+        if not isinstance(status, dict):
+            status = {}
     except (OSError, ValueError):
         status = {}
-    status["installed"] = read_text(os.path.join(SHARE, "version"), "unknown")
-    status["running"] = run(["systemctl", "is-active", "printserver-update.service"])[1].strip() == "activating"
+    status["installed"] = installed_version()
+    status["requested"] = os.path.exists(os.path.join(UPDATE_CONFIG, "run-now"))
+    status["running"] = status["requested"] or status.get("state") == "running" or \
+        run(["systemctl", "is-active", "printserver-update.service"])[1].strip() == "activating"
+    status["auto"] = read_text(os.path.join(UPDATE_CONFIG, "auto")) == "on"
     return status
+
+
+def ask_updater(what, value=None):
+    """The page only asks; printserver-update (root's oneshot) decides and does.
+    run-now: printserver-update.path starts it at once. auto: "on" or "off"."""
+    os.makedirs(UPDATE_CONFIG, mode=0o750, exist_ok=True)
+    path = os.path.join(UPDATE_CONFIG, what)
+    with open(path + ".new", "w") as f:
+        f.write(value or "")
+    os.replace(path + ".new", path)
 
 
 def state():
@@ -377,6 +410,7 @@ def state():
         "tailscale": tailscale(),
         "update": update_status(),
         "password_file": os.path.exists(PW_FILE),
+        "must_change": os.path.exists(MUST_CHANGE),
         "raven": raven.status(),
     }
 
@@ -537,12 +571,26 @@ class Handler(BaseHTTPRequestHandler):
         return ("Set-Cookie", "ps_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s"
                 % (token, max_age, "; Secure" if self.secure else ""))
 
+    def must_change(self):
+        """Until the generated password is replaced, the page does nothing else."""
+        if os.path.exists(MUST_CHANGE):
+            self.send_json({"error": "Choose your own password first.", "must_change": True}, 403)
+            return True
+        return False
+
     def do_GET(self):
         url = urlparse(self.path)
+        if url.path == "/health":
+            # For the updater (is the new version up?) and monitoring; says nothing private.
+            return self.send_json({"ok": True, "version": installed_version()})
         if not url.path.startswith("/api/"):
             return self.static(url.path)
         if not SESSIONS.valid(self.token()):
             return self.send_json({"error": "Log in first."}, 401)
+        if url.path == "/api/me":
+            return self.send_json({"must_change": os.path.exists(MUST_CHANGE), "hostname": socket.gethostname()})
+        if self.must_change():
+            return
         q = parse_qs(url.query)
         try:
             if url.path == "/api/state":
@@ -606,6 +654,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.login(body)
         if not SESSIONS.valid(self.token()):
             return self.send_json({"error": "Log in first."}, 401)
+        if url.path == "/api/password":
+            return self.change_password(body)
+        if url.path != "/api/logout" and self.must_change():
+            return
         try:
             self.send_json(self.change(url.path, body) or {"ok": True})
         except (Refused, raven.RavenError) as e:
@@ -622,22 +674,28 @@ class Handler(BaseHTTPRequestHandler):
             SESSIONS.failed()
             time.sleep(1)
             return self.send_json({"error": "Wrong password."}, 401)
-        self.send_json({"ok": True}, extra=[self.cookie(SESSIONS.new(), SESSION_HOURS * 3600)])
+        self.send_json({"ok": True, "must_change": os.path.exists(MUST_CHANGE)},
+                       extra=[self.cookie(SESSIONS.new(), SESSION_HOURS * 3600)])
+
+    def change_password(self, body):
+        """Every other session ends; this browser stays signed in."""
+        if not check_password(str(body.get("current") or ""), stored_hash()):
+            return self.send_json({"error": "The current password is wrong."}, 400)
+        try:
+            ok, err = set_password(str(body.get("new") or ""))
+        except ValueError as e:
+            return self.send_json({"error": str(e)[0].upper() + str(e)[1:] + "."}, 400)
+        SESSIONS.drop()
+        cookie = self.cookie(SESSIONS.new(), SESSION_HOURS * 3600)
+        if not ok:
+            return self.send_json({"error": "The page's password changed, but CUPS's own login did not: " + err},
+                                  400, extra=[cookie])
+        self.send_json({"ok": True}, extra=[cookie])
 
     def change(self, path, body):
         parts = path.strip("/").split("/")[1:]
         if parts == ["logout"]:
             SESSIONS.drop(self.token())
-        elif parts == ["password"]:
-            if not check_password(str(body.get("current") or ""), stored_hash()):
-                raise Refused("The current password is wrong.")
-            try:
-                ok, err = set_password(str(body.get("new") or ""))
-            except ValueError as e:
-                raise Refused(str(e)[0].upper() + str(e)[1:] + ".")
-            SESSIONS.drop()
-            if not ok:
-                raise Refused("The page's password changed, but CUPS's own login did not: " + err)
         elif parts == ["printers"]:
             add_printer(body)
         elif len(parts) == 3 and parts[0] == "printers":
@@ -659,12 +717,10 @@ class Handler(BaseHTTPRequestHandler):
             return raven.preview()
         elif parts == ["raven", "reset"]:
             raven.reset(str(body.get("what") or ""))
-        elif parts == ["update", "check"]:
-            code, out, err = run(["printserver-update", "check"], timeout=90)
-            if code != 0:
-                raise Refused((err or out).strip().splitlines()[-1] if (err or out).strip() else "The check failed.")
-        elif parts == ["update", "install"]:
-            must(run(["systemctl", "start", "--no-block", "printserver-update.service"]), "Could not start the update")
+        elif parts == ["update", "run"]:
+            ask_updater("run-now")
+        elif parts == ["update", "auto"]:
+            ask_updater("auto", "on" if body.get("on") is True else "off")
         else:
             raise Refused("Not found.")
 
@@ -743,13 +799,14 @@ def main(argv):
         serve()
     elif cmd == "set-password":
         try:
-            ok, err = set_password(sys.stdin.readline().rstrip("\n"), keep_file="--keep-file" in argv)
+            ok, err = set_password(sys.stdin.readline().rstrip("\n"), keep_file="--keep-file" in argv,
+                                   must_change="--must-change" in argv)
         except ValueError as e:
             sys.exit("printserver-admin: %s" % e)
         if not ok:
             sys.exit("printserver-admin: the page's password is set, but chpasswd failed: %s" % err)
     elif cmd == "reset-password":
-        print("New admin password: %s\n(also in %s; restart not needed)" % (reset_password(), PW_FILE))
+        print("New admin password: %s\n(also in %s; the next sign-in asks for your own)" % (reset_password(), PW_FILE))
     else:
         sys.exit(__doc__)
 

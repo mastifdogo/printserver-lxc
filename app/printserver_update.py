@@ -1,58 +1,108 @@
 #!/usr/bin/env python3
-"""Looks for a newer release of the print server on GitHub and, only when
-asked to, installs it.
+"""Installs the newest release of the print server from GitHub.
 
-  printserver-update check     see whether a newer release exists (a daily timer does this)
-  printserver-update install   check, and install the newer release if there is one
+  printserver-update           what printserver-update.service runs: acts on a request from the
+                               admin page (update-config/run-now), on an automatic update that is
+                               due (update-config/auto holds "on"), or else looks once a day
+                               whether a newer release exists, installing nothing
+  printserver-update install   install the newest release now, by hand
+  printserver-update check     only look whether a newer release exists
 
-Nothing is installed unless "install" is run: by the admin page's button or
-by hand. A release is installed by the deploy/install.sh inside it, the same
-script that built the template. Debian's own packages are not touched.
+printserver-update.path starts the service as soon as run-now appears (the
+admin page's "Check now", or a new container's first boot), and
+printserver-update.timer every night. Automatic updates are off until they are
+switched on on the admin page's Updates page, and run at most once a day.
 
-Settings, in /etc/printserver/printserver.env (all optional):
-  GITHUB_TOKEN=...   a GitHub token, only if GitHub says the hourly limit is used up
-  REPO=owner/name    look for releases somewhere else
+An update: finds the latest release through github.com's own redirect (no
+API call, so GitHub's hourly API limit doesn't apply), downloads it and its
+SHA256SUMS into a root-only cache and checks the checksum, backs up the
+printer setup (/etc/cups, /etc/printserver), keeps a copy of the installed
+programs, runs the release's own deploy/install.sh (the same script that
+built the template), restarts the admin page and puts the copy back if the
+page doesn't answer with the new version. What happened is written to
+update-status/status.json, which the admin page shows. Debian's own packages
+(CUPS, Tailscale) are not touched: apt upgrade does those.
+
+The repository comes from /etc/printserver/update-repo (owner/name),
+written by the installer.
 """
 import datetime
 import fcntl
+import glob
 import hashlib
 import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
-import tempfile
+import time
 import urllib.error
 import urllib.request
 
 ETC = os.environ.get("PRINTSERVER_ETC", "/etc/printserver")
 STATE = os.environ.get("PRINTSERVER_STATE", "/var/lib/printserver")
 SHARE = os.environ.get("PRINTSERVER_SHARE", "/usr/local/share/printserver")
-API = os.environ.get("PRINTSERVER_GITHUB_API", "https://api.github.com")
+CACHE = os.environ.get("PRINTSERVER_UPDATE_CACHE", "/var/cache/printserver-update")
+ROOT = os.environ.get("PRINTSERVER_ROOT", "/")  # where the programs are; tests point it elsewhere
 DOWNLOADS = os.environ.get("PRINTSERVER_GITHUB_DOWNLOADS", "https://github.com")
+# The admin page's health URL: https, or plain http on a server without a certificate.
+HEALTH_URLS = os.environ.get("PRINTSERVER_HEALTH_URL", "https://127.0.0.1/health http://127.0.0.1/health").split()
 DEFAULT_REPO = "mastifdogo/printserver-lxc"
 MAX_BYTES = 50 * 1024 * 1024
-STATUS_FILE = os.path.join(STATE, "update-status.json")
+TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+DAY = 20 * 3600  # "once a day", with room for the timer's random delay
+
+CONFIG_DIR = os.path.join(STATE, "update-config")  # what the admin page asks for: run-now, auto
+STATUS_DIR = os.path.join(STATE, "update-status")  # status.json, for the admin page
+STATUS_FILE = os.path.join(STATUS_DIR, "status.json")
+
+# What an update replaces, relative to ROOT: copied aside before installing and
+# put back if the new version fails. Printers and settings are not in it
+# (install.sh doesn't change them); they go in the backup instead.
+PROGRAMS = [
+    "usr/local/lib/printserver", "usr/local/share/printserver",
+    "usr/local/sbin/printserver-admin", "usr/local/sbin/printserver-update",
+    "usr/local/sbin/printserver-firstboot", "usr/local/bin/printserver-status",
+    "usr/local/bin/airsaned",
+    "etc/systemd/system/printserver-*.service", "etc/systemd/system/printserver-*.timer",
+    "etc/systemd/system/printserver-*.path", "etc/systemd/system/ipp-usb-standalone.service",
+    "etc/systemd/system/cups.service.d/firstboot.conf",
+    "etc/systemd/system/tailscaled.service.d/needs-tun.conf",
+    "usr/lib/*/sane/libsane-avision.so.1.*[0-9]",  # the Raven Compact driver (not the .debian original)
+]
+BACKUP = ["etc/cups", "etc/printserver"]
 
 
 class UpdateError(Exception):
     pass
 
 
-def settings():
-    out = {}
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log(msg):
+    print("printserver-update: %s" % msg, flush=True)
+
+
+def read_text(path, limit=4096):
     try:
-        with open(os.path.join(ETC, "printserver.env")) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    out[k.strip()] = v.strip().strip("'\"")
+        with open(path) as f:
+            return f.read(limit).strip()
     except OSError:
-        pass
-    return out
+        return ""
+
+
+def repository():
+    repo = read_text(os.path.join(ETC, "update-repo")).splitlines()
+    repo = repo[0].strip() if repo else DEFAULT_REPO
+    if not REPO_RE.match(repo):
+        raise UpdateError("%s does not hold a repository (owner/name)" % os.path.join(ETC, "update-repo"))
+    return repo
 
 
 def parse_version(tag):
@@ -69,65 +119,80 @@ def is_newer(latest, installed):
 
 
 def installed_version():
-    try:
-        with open(os.path.join(SHARE, "version")) as f:
-            return f.read().strip()
-    except OSError:
-        return "unknown"
+    return read_text(os.path.join(SHARE, "version")) or "unknown"
 
 
-def fetch(url, token=None, limit=MAX_BYTES):
-    headers = {"User-Agent": "printserver-update", "Accept": "application/vnd.github+json"}
-    if token and url.startswith(API + "/"):
-        headers["Authorization"] = "Bearer " + token  # the token goes to GitHub's API only
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
-            data = r.read(limit + 1)
-    except urllib.error.HTTPError as e:
-        raise UpdateError(explain_http(e.code, e.headers, bool(token)))
-    except (urllib.error.URLError, OSError) as e:
-        raise UpdateError("GitHub could not be reached: %s" % getattr(e, "reason", e))
-    if len(data) > limit:
-        raise UpdateError("the download from %s is larger than expected" % url)
-    return data
+# --- status.json -------------------------------------------------------------------
+
+_started = now()
 
 
-def explain_http(code, headers, has_token):
-    if code in (403, 429) and (headers.get("x-ratelimit-remaining") == "0" or headers.get("retry-after")):
-        when = ""
-        try:
-            reset = datetime.datetime.fromtimestamp(int(headers.get("x-ratelimit-reset")))
-            when = " Try again after %s." % reset.strftime("%H:%M")
-        except (TypeError, ValueError):
-            pass
-        hint = "" if has_token else " (GitHub allows 60 requests an hour per address without a token; " \
-                                    "GITHUB_TOKEN in /etc/printserver/printserver.env raises that.)"
-        return "GitHub's request limit is used up.%s%s" % (when, hint)
+def write_status(state, message, **fields):
+    """state: running, ok (up to date, or installed), available (a newer one exists,
+    nothing installed) or error. Written atomically: the admin page may be reading it."""
+    data = dict(fields, state=state, message=message, installed=installed_version(),
+                started_at=_started, checked_at=None if state == "running" else now())
+    os.makedirs(STATUS_DIR, exist_ok=True)
+    tmp = STATUS_FILE + ".new"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, STATUS_FILE)
+    log(message)
+
+
+# --- talking to GitHub -------------------------------------------------------------
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # the redirect itself is the answer
+
+
+def explain_http(code):
+    if code in (403, 429):
+        return "GitHub is refusing requests from this address for now (%d). Try again in an hour." % code
     if code == 404:
         return "GitHub has no published release for this server (or the repository is private)."
-    if code == 401:
-        return "GitHub refused the token in /etc/printserver/printserver.env."
     return "GitHub answered %d." % code
 
 
-def latest_release(repo, token):
+def latest_release(repo):
+    """The newest release's tag. github.com answers /releases/latest with a redirect to
+    /releases/tag/<tag>, skipping drafts and pre-releases."""
+    req = urllib.request.Request("%s/%s/releases/latest" % (DOWNLOADS, repo), method="HEAD",
+                                 headers={"User-Agent": "printserver-update"})
     try:
-        data = json.loads(fetch("%s/repos/%s/releases/latest" % (API, repo), token, limit=2 * 1024 * 1024))
-    except ValueError:
-        raise UpdateError("GitHub's answer could not be read.")
-    tag = data.get("tag_name") or ""
-    if parse_version(tag) is None:
-        raise UpdateError("the latest release has an unexpected tag: %r" % tag)
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=30):
+            location = ""  # 200: the releases page itself, so there is no release yet
+    except urllib.error.HTTPError as e:
+        if e.code not in (301, 302, 303, 307, 308):
+            raise UpdateError(explain_http(e.code))
+        location = e.headers.get("Location") or ""
+    except (urllib.error.URLError, OSError) as e:
+        raise UpdateError("GitHub could not be reached: %s" % getattr(e, "reason", e))
+    tag = location.rsplit("/tag/", 1)[1] if "/tag/" in location else ""
+    if not TAG_RE.match(tag):
+        raise UpdateError("GitHub has no published release for this server (or the repository is private).")
     return tag
 
 
-def write_status(**fields):
-    fields["checked_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    os.makedirs(STATE, exist_ok=True)
-    tmp = STATUS_FILE + ".new"
-    with open(tmp, "w") as f:
-        json.dump(fields, f)
-    os.replace(tmp, STATUS_FILE)
+def fetch(url, path, limit=MAX_BYTES):
+    req = urllib.request.Request(url, headers={"User-Agent": "printserver-update"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r, open(path, "wb") as out:
+            total = 0
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise UpdateError("the download from %s is larger than expected" % url)
+                out.write(chunk)
+    except urllib.error.HTTPError as e:
+        raise UpdateError("%s: %s" % (url.rsplit("/", 1)[-1], explain_http(e.code)))
+    except (urllib.error.URLError, OSError) as e:
+        raise UpdateError("GitHub could not be reached: %s" % getattr(e, "reason", e))
 
 
 def checksum_for(sums_text, name):
@@ -142,16 +207,18 @@ def download_release(repo, tag, workdir):
     """Downloads and checks the release tarball; returns the unpacked directory."""
     name = "printserver-%s.tar.gz" % tag
     base = "%s/%s/releases/download/%s/" % (DOWNLOADS, repo, tag)
-    sums = fetch(base + "SHA256SUMS", limit=65536).decode("utf-8", "replace")
-    expected = checksum_for(sums, name)
+    fetch(base + "SHA256SUMS", os.path.join(workdir, "SHA256SUMS"), limit=65536)
+    expected = checksum_for(read_text(os.path.join(workdir, "SHA256SUMS"), 65536), name)
     if not expected:
         raise UpdateError("release %s has no %s to install from" % (tag, name))
-    data = fetch(base + name)
-    if hashlib.sha256(data).hexdigest() != expected:
-        raise UpdateError("the download of %s does not match its checksum; nothing was installed" % name)
     tarball = os.path.join(workdir, name)
-    with open(tarball, "wb") as f:
-        f.write(data)
+    fetch(base + name, tarball)
+    h = hashlib.sha256()
+    with open(tarball, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    if h.hexdigest() != expected:
+        raise UpdateError("the download of %s does not match its checksum; nothing was installed" % name)
     target = os.path.join(workdir, "release")
     with tarfile.open(tarball) as t:
         t.extractall(target, filter="data")
@@ -162,42 +229,156 @@ def download_release(repo, tag, workdir):
     return root
 
 
-def check(repo, token):
+# --- backup, copy, roll back -------------------------------------------------------
+
+def existing(patterns):
+    out = []
+    for p in patterns:
+        for hit in sorted(glob.glob(os.path.join(ROOT, p))):
+            if os.path.lexists(hit):
+                out.append(os.path.relpath(hit, ROOT))
+    return out
+
+
+def tar_paths(archive, paths):
+    with tarfile.open(archive, "w:gz") as t:
+        for p in paths:
+            t.add(os.path.join(ROOT, p), arcname=p)
+
+
+def backup(tag):
+    """The printer setup, before anything is installed: one backup, replaced each time."""
+    for old in glob.glob(os.path.join(CACHE, "backup-before-*.tar.gz")):
+        os.remove(old)
+    path = os.path.join(CACHE, "backup-before-%s.tar.gz" % tag)
+    tar_paths(path, existing(BACKUP))
+    return path
+
+
+def keep_copy():
+    path = os.path.join(CACHE, "previous.tar.gz")
+    tar_paths(path, existing(PROGRAMS))
+    return path
+
+
+def put_back(copy):
+    lib = os.path.join(ROOT, "usr/local/lib/printserver")
+    shutil.rmtree(lib, ignore_errors=True)  # files the new version added must not stay behind
+    with tarfile.open(copy) as t:
+        t.extractall(ROOT, filter="fully_trusted")  # our own copy of our own files, owners kept
+    systemctl("daemon-reload")
+    systemctl("restart", "printserver-admin.service")
+
+
+def systemctl(*args):
+    try:
+        return subprocess.run(["systemctl"] + list(args), timeout=120).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return 1
+
+
+def healthy(version, tries=30, pause=2):
+    """The admin page answers its health URL with the version just installed."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # this container's own certificate, on 127.0.0.1
+    for _ in range(tries):
+        time.sleep(pause)
+        for url in HEALTH_URLS:
+            try:
+                with urllib.request.urlopen(url, timeout=3, context=ctx) as r:
+                    if json.loads(r.read(4096) or b"{}").get("version") == version:
+                        return True
+            except (OSError, ValueError, urllib.error.URLError):
+                pass
+    return False
+
+
+# --- what the commands do ----------------------------------------------------------
+
+def check(repo):
     installed = installed_version()
-    latest = latest_release(repo, token)
+    write_status("running", "Asking GitHub for the newest release…")
+    latest = latest_release(repo)
     newer = is_newer(latest, installed)
-    write_status(state="available" if newer else "current", installed=installed, latest=latest,
-                 message="Version %s is available." % latest if newer else "This is the latest version.")
+    if newer:
+        write_status("available", "Version %s is available." % latest, latest=latest)
+    else:
+        write_status("ok", "Up to date: %s is the newest release." % installed, latest=latest)
     return installed, latest, newer
 
 
-def install(repo, token):
-    installed, latest, newer = check(repo, token)
+def install(repo):
+    installed, latest, newer = check(repo)
     if not newer:
-        print("already up to date (%s)" % installed)
-        return
-    print("installing %s (this server has %s)" % (latest, installed), flush=True)
-    workdir = tempfile.mkdtemp(prefix="update-", dir=STATE)
+        return False
+    os.makedirs(CACHE, exist_ok=True)
+    os.chmod(CACHE, 0o700)
+    workdir = os.path.join(CACHE, latest)
+    shutil.rmtree(workdir, ignore_errors=True)
+    os.makedirs(workdir, mode=0o700)
     try:
+        write_status("running", "Downloading %s…" % latest, latest=latest)
         root = download_release(repo, latest, workdir)
-        p = subprocess.run(["sh", os.path.join(root, "deploy", "install.sh")])
+        write_status("running", "Backing up the printer setup before installing %s…" % latest, latest=latest)
+        try:
+            saved = backup(latest)
+            copy = keep_copy()
+        except OSError as e:
+            raise UpdateError("the backup failed, so nothing was installed: %s" % e)
+        write_status("running", "Installing %s…" % latest, latest=latest)
+        p = subprocess.run(["sh", os.path.join(root, "deploy", "install.sh")], cwd=root)
         if p.returncode != 0:
-            raise UpdateError("the installer of %s failed (journalctl -u printserver-update)" % latest)
+            put_back(copy)
+            raise UpdateError("the installer of %s failed; %s was put back (journalctl -u printserver-update)"
+                              % (latest, installed))
+        systemctl("daemon-reload")
+        systemctl("restart", "printserver-admin.service")
+        if not healthy(latest):
+            put_back(copy)
+            raise UpdateError("%s did not start correctly; %s was put back" % (latest, installed))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    write_status(state="current", installed=latest, latest=latest, message="Updated from %s to %s." % (installed, latest))
-    print("updated to %s" % latest)
+    write_status("ok", "Installed %s (was %s). The printer setup from before is in %s." % (latest, installed, saved),
+                 latest=latest, previous=installed)
+    return True
+
+
+def older_than(path, seconds):
+    try:
+        return time.time() - os.path.getmtime(path) > seconds
+    except OSError:
+        return True
+
+
+def touch(path):
+    with open(path, "a"):
+        pass
+    os.utime(path)
+
+
+def run(repo):
+    """One start of printserver-update.service: do what was asked, or what is due."""
+    run_now = os.path.join(CONFIG_DIR, "run-now")
+    manual = os.path.exists(run_now)
+    if manual:
+        os.remove(run_now)  # first: a failing update must not be started over and over by the .path unit
+    auto = read_text(os.path.join(CONFIG_DIR, "auto"), 8) == "on"  # only the exact word counts
+    os.makedirs(STATUS_DIR, exist_ok=True)
+    stamp = os.path.join(STATUS_DIR, ".last-automatic")
+    due = auto and older_than(stamp, DAY)
+    if manual or due:
+        if due:
+            touch(stamp)
+        install(repo)
+    elif older_than(STATUS_FILE, DAY):
+        check(repo)  # automatic updates are off: only say on the admin page that one exists
 
 
 def main(argv):
-    cmd = argv[1] if len(argv) > 1 else ""
-    if cmd not in ("check", "install"):
+    cmd = argv[1] if len(argv) > 1 else "run"
+    if cmd not in ("run", "check", "install"):
         sys.exit(__doc__)
-    conf = settings()
-    repo = conf.get("REPO") or DEFAULT_REPO
-    if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
-        sys.exit("printserver-update: REPO in printserver.env must look like owner/name")
-    token = conf.get("GITHUB_TOKEN") or None
     os.makedirs(STATE, exist_ok=True)
     lock = open(os.path.join(STATE, "update.lock"), "w")
     try:
@@ -205,14 +386,17 @@ def main(argv):
     except OSError:
         sys.exit("printserver-update: another update is running")
     try:
+        repo = repository()
         if cmd == "check":
-            installed, latest, newer = check(repo, token)
+            installed, latest, newer = check(repo)
             print("installed %s, latest %s%s" % (installed, latest, ": update available" if newer else ""))
+        elif cmd == "install":
+            install(repo)
         else:
-            install(repo, token)
+            run(repo)
     except UpdateError as e:
         msg = str(e)
-        write_status(state="error", installed=installed_version(), message=msg[0].upper() + msg[1:])
+        write_status("error", "Update failed: " + msg)
         sys.exit("printserver-update: %s" % msg)
 
 

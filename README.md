@@ -15,21 +15,29 @@ into the Proxmox host into a network one:
   Linux does not support by itself, works over USB and is shared like any
   other scanner. The admin page calibrates its brightness and colours.
 - **Admin page**: one password-protected page for all printers and
-  scanners, the server's services and its updates.
+  scanners, the server's services and its updates, which it installs from
+  GitHub by itself if you let it.
 - **Tailscale** is installed. After `tailscale up` the same server is
   reachable from your tailnet.
 
 ## Install
 
-1. **Get the template.** In the Proxmox node's shell, with the tag of the
-   latest [release](../../releases) (its notes have these lines ready to
-   copy, with the checksum):
+1. **Get the template.** It is in the
+   [LXC template release](../../releases/tag/lxc-template), always under the
+   same name (its notes have these lines with the checksum). In the Proxmox
+   node's shell:
 
    ```sh
-   cd /var/lib/vz/template/cache
-   wget https://github.com/mastifdogo/printserver-lxc/releases/download/<tag>/debian-13-printserver_<tag>_amd64.tar.zst
-   wget -P /root https://github.com/mastifdogo/printserver-lxc/releases/download/<tag>/pve-printserver-setup.sh
+   wget -O /var/lib/vz/template/cache/debian-13-printserver_amd64.tar.zst \
+     https://github.com/mastifdogo/printserver-lxc/releases/download/lxc-template/debian-13-printserver_amd64.tar.zst
+   wget -O /root/pve-printserver-setup.sh \
+     https://github.com/mastifdogo/printserver-lxc/releases/download/lxc-template/pve-printserver-setup.sh
    ```
+
+   Or in the web interface: local → CT Templates → **Download from URL**
+   with the first address. The template isn't rebuilt for every release: a
+   new container installs the newest release by itself on its first start
+   (it needs to reach github.com for that; see [Updates](#updates)).
 
 2. **Create the container.** Create CT → the template → **Unprivileged:
    yes** → a root password (this is the console password) → 1 core, 512 MB
@@ -37,7 +45,7 @@ into the Proxmox host into a network one:
    the node's shell:
 
    ```sh
-   pct create <ctid> local:vztmpl/debian-13-printserver_<tag>_amd64.tar.zst \
+   pct create <ctid> local:vztmpl/debian-13-printserver_amd64.tar.zst \
      --hostname printserver --unprivileged 1 --features nesting=1 \
      --cores 1 --memory 512 --swap 256 --rootfs local-lvm:4 \
      --net0 name=eth0,bridge=vmbr0,ip=dhcp --password
@@ -65,15 +73,17 @@ into the Proxmox host into a network one:
 
    It lists the USB devices, the printers CUPS can add, and the scanners.
 
-5. **Open the admin page**: `https://<container address>/` (the browser
-   warns about the certificate the container made for itself). The password
-   is in `/root/printserver-admin-password`:
+5. **Open the admin page**: `https://<container address>/` (the
+   container's console shows the address above its login prompt; the
+   browser warns about the certificate the container made for itself). The
+   first password was generated for this container:
 
    ```sh
    pct exec <ctid> -- cat /root/printserver-admin-password
    ```
 
-   Change it at the bottom of the page; the file is then removed.
+   Sign in with it, and the page asks you to choose your own (4 characters
+   or more); the generated one then stops working and its file is removed.
 
 6. **Add the printer.** Printers → Add a printer lists what the server sees.
    Press Add next to one, pick its driver (type the make or model to
@@ -105,10 +115,12 @@ into the Proxmox host into a network one:
 | Raven Compact | Appears when that scanner is connected: test scan and calibration. |
 | USB devices | What the host passes in, and whether the container may use each device. "Rescan devices" after plugging something in. |
 | Services | State, last log lines and a restart button for each. |
-| Updates | The installed version, whether a newer one exists, and "Install update". |
-| Admin password | Changes the password of this page and of CUPS's own pages (user `admin`, port 631), which still work for anything this page doesn't cover. |
+| Tailscale | Whether the server is on your tailnet, and its address there. |
+| Settings | Changes the password of this page and of CUPS's own pages (user `admin`, port 631), which still work for anything this page doesn't cover; light or dark look (also the sidebar's Theme button). |
+| Updates | The installed version, the newest release, "Check now" and automatic updates. |
 
-Lost the password: `pct exec <ctid> -- printserver-admin reset-password`.
+Lost the password: `pct exec <ctid> -- printserver-admin reset-password`
+prints a new one; signing in with it asks you to choose your own again.
 
 ## Raven Compact scanner
 
@@ -146,24 +158,32 @@ format nobody has documented.
 
 ## Updates
 
-The server asks GitHub once a day whether a newer release exists and shows
-it on the admin page. **Nothing is installed by itself**: an update is
-installed when you press "Install update", or run
+Updates come from this repository's GitHub releases, and only when you let
+them:
 
-```sh
-pct exec <ctid> -- printserver-update install
-```
+- **Check now** on the Updates page looks for a newer release and, if there
+  is one, installs it. The page follows it and reloads when it is done.
+- **Install new releases automatically, once a night**: off until you tick
+  it. When it is on, the server installs a new release overnight by itself.
+- With automatic updates off, the server still looks once a day and the
+  Updates page says when a newer release exists.
+- A new container installs the newest release on its first start, so a
+  template built months ago is up to date within minutes.
+
+By hand: `pct exec <ctid> -- printserver-update install`.
 
 An update replaces the admin page, the scripts, the service files and the
-Raven Compact scanner driver. It
-does not touch your printers, and it does not update Debian's packages
-(CUPS, Tailscale): for those, `apt update && apt upgrade` in the container.
+scanner drivers (the Raven Compact driver, AirSane). Before it does, it backs
+up `/etc/cups` and `/etc/printserver` into
+`/var/cache/printserver-update/backup-before-<version>.tar.gz` and keeps a
+copy of the installed programs; if the new admin page doesn't start, the copy
+is put back and the Updates page says why. It does not touch your printers,
+and it does not update Debian's packages (CUPS, Tailscale): for those,
+`apt update && apt upgrade` in the container. Its log:
+`journalctl -u printserver-update`.
 
 A container made from v0.0.0 has no admin page or updater; the release
 notes have the one command that adds them.
-
-If the check says GitHub's request limit is used up, wait an hour, or put a
-GitHub token in `/etc/printserver/printserver.env` (`GITHUB_TOKEN=...`).
 
 ## Tailscale
 
@@ -200,20 +220,39 @@ The admin page's "USB devices" and "Services" sections first, or
 | Plugged in after the container started and nothing changed | "Rescan devices" on the admin page (a container gets no plug-in events). |
 | A service isn't `active` | `pct exec <ctid> -- journalctl -u <service> -n 50`. A `226/NAMESPACE` error means nesting is off (step 2). |
 | The container won't start: "Failed to run autodev hooks" | It has a Proxmox Device Passthrough entry for the same USB device. Remove it (`pct set <ctid> --delete dev0`); the setup script passes every USB device in already. |
-| Console goes back to `login:` | The root password is the one typed in Create CT; `pct enter <ctid>` then `passwd` sets one. |
+| Console goes back to `login:` | The root password is the one typed in Create CT; `pct enter <ctid>` then `passwd` sets one. (The admin page's password is a different one: see step 5.) |
+| The Updates page says an update failed | It says why; the version before is still running. `journalctl -u printserver-update -n 50` has the details. A new container needs to reach github.com. |
 
 ## Building it yourself
 
 ```sh
-apt install mmdebstrap zstd git curl
+apt install mmdebstrap zstd git curl gpg
 make test
 make release VERSION=v1.0.0
 sudo deploy/lxc-template/build-lxc-template.sh --release dist/printserver-v1.0.0.tar.gz
 python3 deploy/lxc-template/check-template.py dist/debian-13-printserver_v1.0.0_amd64.tar.zst
+sudo deploy/lxc-template/test-firstboot.sh dist/debian-13-printserver_v1.0.0_amd64.tar.zst v1.0.0
 ```
 
-Releases are built by `.github/workflows/release.yml`: Actions → Release →
-Run workflow → a tag such as `v1.0.1`.
+The last line tries first boot and the admin page inside the image (not a
+booted container).
+
+## Releasing
+
+`.github/workflows/ci.yml` runs the tests and builds and checks the template
+on every push; release only a commit it passed for.
+`.github/workflows/release.yml` publishes a release: Actions → Release → Run
+workflow on `main` with a tag such as `v1.0.1`, or push a branch named
+`release/v1.0.1` (`release-template/v1.0.1` to rebuild the template too)
+pointing at a commit on `main`; the workflow deletes that branch afterwards.
+
+- A fix raises the last number (`v0.3.0 → v0.3.1`), a feature the middle one
+  (`v0.3.1 → v0.4.0`).
+- Raising the middle (or first) number also rebuilds the template and puts
+  it in the fixed `lxc-template` release; a fix that changes the image
+  itself ticks "Rebuild the LXC template" instead.
+- A suffix (`v0.4.0-rc.1`) makes a pre-release, which servers don't install.
+- Running it again for the same tag replaces the release's files.
 
 The container holds nothing worth backing up except the printer queues in
 `/etc/cups`; SSH keys, the TLS key and the admin password are made by each

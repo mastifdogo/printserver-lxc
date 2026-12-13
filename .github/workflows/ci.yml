@@ -1,0 +1,62 @@
+# Tests every push and builds the Proxmox LXC template from it, publishing
+# nothing. A release is only made from a commit this has passed for, so a
+# release is never the first time the template is built.
+#
+# The template here is built without the Raven Compact driver and the patched
+# AirSane prebuilt in the release (those take long; release.yml builds them),
+# so the build script compiles AirSane itself, as it does without them.
+name: CI
+
+on:
+  push:
+    # Not the branches that only ask for a release (release.yml tests those).
+    branches: ['**', '!release/**', '!release-template/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+      - run: make lint
+
+  template:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SUITE: trixie
+      VERSION: v0.0.0-ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install image build tools
+        timeout-minutes: 10
+        run: deploy/lxc-template/ci-install-build-tools.sh "$SUITE"
+
+      - name: Build the release tarball
+        run: make release VERSION="$VERSION" # → dist/printserver-$VERSION.tar.gz
+
+      - name: Build the LXC template
+        run: |
+          sudo deploy/lxc-template/build-lxc-template.sh --release "dist/printserver-$VERSION.tar.gz"
+          sudo chown -R "$(id -u):$(id -g)" dist
+
+      - name: Check the template
+        run: |
+          pip install --quiet zstandard
+          python3 deploy/lxc-template/check-template.py dist/debian-*-printserver_"$VERSION"_amd64.tar.zst \
+            --require usr/sbin/cupsd --require usr/local/bin/airsaned --require usr/sbin/tailscaled \
+            --require usr/sbin/ipp-usb --require usr/local/sbin/printserver-firstboot \
+            --require usr/local/sbin/printserver-admin --require usr/local/sbin/printserver-update
+
+      - name: Try first boot in the image
+        run: sudo deploy/lxc-template/test-firstboot.sh dist/debian-*-printserver_"$VERSION"_amd64.tar.zst "$VERSION"

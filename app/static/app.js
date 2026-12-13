@@ -17,14 +17,19 @@ function put(el, children, add) {
   const list = children.flat(Infinity).filter((c) => c != null && c !== false);
   if (add) el.append(...list); else el.replaceChildren(...list);
 }
-const tag = (text, kind) => h('span', {class: 'tag ' + (kind || '')}, text);
+const badge = (text, kind) => h('span', {class: 'badge ' + (kind || '')}, text);
+// A table in its scrolling wrapper (every list): head is a list of column names.
+const table = (head, rows) => h('div', {class: 'table-wrap'}, h('table', null,
+  h('thead', null, h('tr', null, head.map((c) => h('th', null, c)))), h('tbody', null, rows)));
+const sub = (text) => h('span', {class: 'sub small muted'}, text);
 
 async function api(path, body) {
   const opts = body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
   let res;
   try { res = await fetch(path, opts); } catch (e) { throw new Error('The server did not answer.'); }
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== '/api/login') { showLogin(); throw new Error('Log in again.'); }
+  if (res.status === 401 && path !== '/api/login') { showLogin(); throw new Error('Sign in again.'); }
+  if (res.status === 403 && data.must_change) { showChoose(true); throw new Error(data.error); }
   if (!res.ok) throw new Error(data.error || 'The server answered ' + res.status + '.');
   return data;
 }
@@ -44,17 +49,47 @@ async function act(button, fn, done) {
   finally { if (button) button.disabled = false; }
 }
 
-function showLogin() { $('app').hidden = true; $('login').hidden = false; $('login-password').focus(); }
+// Which of the three screens shows: sign in, choose a password, or the frame.
+function screen(which) {
+  for (const id of ['login', 'choose', 'app']) $(id).hidden = id !== which;
+}
+function showLogin() { screen('login'); $('login-password').focus(); }
+// forced: after signing in with the generated password; otherwise from Settings.
+function showChoose(forced) {
+  screen('choose');
+  $('choose-title').textContent = forced ? 'Choose your password' : 'Change your password';
+  $('choose-intro').hidden = !forced;
+  $('choose-save').textContent = forced ? 'Save and go on' : 'Save';
+  $('choose-cancel').hidden = forced;
+  say('choose-error', '');
+  $('pw-current').focus();
+}
+
+// --- pages (one HTML file; the address's #fragment picks the page) -----------
+const PAGES = ['printers', 'scanners', 'raven', 'usb', 'services', 'tailscale', 'settings', 'updates'];
+function showPage() {
+  let page = location.hash.slice(1);
+  if (!PAGES.includes(page)) page = 'printers';
+  for (const sec of document.querySelectorAll('section[data-page]')) sec.hidden = sec.dataset.page !== page;
+  for (const a of document.querySelectorAll('.sidebar a[href^="#"]:not(.brand)')) {
+    if (a.getAttribute('href') === '#' + page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  }
+  const shell = $('app');
+  shell.classList.remove('menu-open');
+  shell.querySelector('.menu-toggle').setAttribute('aria-expanded', 'false');
+  const title = document.querySelector('section[data-page="' + page + '"] h1');
+  document.title = (title ? title.textContent + ' · ' : '') + (current ? current.hostname : 'Print server');
+  say('error', '');
+}
+addEventListener('hashchange', showPage);
 
 let current = null;
 
 async function load() {
   const s = await api('/api/state');
   current = s;
-  $('login').hidden = true; $('app').hidden = false;
-  $('hostname').textContent = s.hostname;
-  document.title = s.hostname + ' · print server';
-  $('addresses').textContent = s.addresses.join('  ·  ');
+  screen('app');
+  $('addresses').textContent = [s.hostname].concat(s.addresses).join('  ·  ');
   $('scan-link').href = 'http://' + location.hostname + ':8090/';
   renderPrinters(s.printers);
   renderUsb(s.usb);
@@ -62,6 +97,7 @@ async function load() {
   renderTailscale(s.tailscale);
   renderUpdate(s.update);
   renderRaven(s.raven);
+  showPage();
 }
 
 // --- Raven Compact calibration ---------------------------------------------
@@ -82,37 +118,37 @@ async function ravenScan(button, path, body, done) {
 }
 
 function renderRaven(r) {
-  const card = $('raven-card');
-  card.hidden = !(r && (r.backend || r.connected));
-  if (card.hidden) return;
+  const show = !!(r && (r.backend || r.connected));
+  $('nav-raven').hidden = !show;
+  if (!show) { if (location.hash === '#raven') location.hash = '#printers'; return; }
   const when = (t) => new Date(t).toLocaleString();
-  put($('raven-status'), [h('p', null,
-    r.connected ? tag('connected', 'good') : tag('not connected', 'warn'),
-    r.backend ? tag('driver ' + r.backend, 'good') : tag('no driver: install the latest update', 'bad'),
-    r.flatfield ? tag('brightness calibrated', 'good') : tag('brightness not calibrated', 'warn'),
-    r.fringe.length ? tag('fringes calibrated', 'good') : tag('fringes not calibrated', 'warn')),
-    !r.connected && h('p', {class: 'hint'}, 'Switch the scanner\'s Wi-Fi off, connect it by USB, then press "Rescan devices" below.')]);
+  put($('raven-status'), [h('p', {class: 'badges'},
+    r.connected ? badge('connected', 'ok') : badge('not connected', 'warn'),
+    r.backend ? badge('driver ' + r.backend, 'ok') : badge('no driver: install the latest update', 'danger'),
+    r.flatfield ? badge('brightness calibrated', 'ok') : badge('brightness not calibrated', 'warn'),
+    r.fringe.length ? badge('fringes calibrated', 'ok') : badge('fringes not calibrated', 'warn')),
+    !r.connected && h('div', {class: 'notice warn'}, 'Switch the scanner\'s Wi-Fi off, connect it by USB, then press "Rescan devices" on USB devices.')]);
   const ready = r.connected && r.backend;
   $('raven-preview').disabled = !ready;
 
   const next = r.flat_next;
   put($('raven-flat'), [
-    h('ul', {class: 'steps'}, r.flat_steps.map((s, i) => h('li', {class: r.flat_done.includes(s) ? 'done' : s === next ? 'next' : ''},
-      (r.flat_done.includes(s) ? '✓ ' : (i + 1) + '. ') + FLAT_LABELS[s]))),
-    h('p', null,
-      h('button', {class: 'primary', disabled: !ready, onclick: (e) => ravenScan(e.target, '/api/raven/flatfield', {step: next},
+    h('ol', {class: 'steps'}, r.flat_steps.map((s) => h('li', {class: r.flat_done.includes(s) ? 'done' : s === next ? 'next' : ''},
+      FLAT_LABELS[s] + (r.flat_done.includes(s) ? ' ✓' : '')))),
+    h('div', {class: 'toolbar'},
+      h('button', {class: 'primary', type: 'button', disabled: !ready, onclick: (e) => ravenScan(e.target, '/api/raven/flatfield', {step: next},
         (res) => res.finished ? 'Brightness calibration saved. It applies to every scan from now on.' : 'Scan accepted. Feed the blank sheet again for the next step.')},
-        'Feed the blank sheet, then press here (' + (r.flat_done.length + 1) + ' of ' + r.flat_steps.length + ')'), ' ',
-      r.flat_done.length ? h('button', {onclick: (e) => act(e.target, () => api('/api/raven/flatfield/restart', {}))}, 'Start over') : null, ' ',
-      r.flatfield ? h('button', {class: 'danger', onclick: (e) => { if (confirm('Remove the brightness calibration?')) act(e.target, () => api('/api/raven/reset', {what: 'flatfield'}), 'Brightness calibration removed.'); }}, 'Remove calibration') : null),
-    r.flatfield && h('p', {class: 'hint'}, 'Calibrated ' + when(r.flatfield) + '. Calibrate again whenever colours drift.')]);
+        'Scan the blank sheet (' + (r.flat_done.length + 1) + ' of ' + r.flat_steps.length + ')'),
+      r.flat_done.length ? h('button', {type: 'button', onclick: (e) => act(e.target, () => api('/api/raven/flatfield/restart', {}))}, 'Start over') : null,
+      r.flatfield ? h('button', {class: 'danger', type: 'button', onclick: (e) => { if (confirm('Remove the brightness calibration?')) act(e.target, () => api('/api/raven/reset', {what: 'flatfield'}), 'Brightness calibration removed.'); }}, 'Remove calibration') : null),
+    r.flatfield && h('p', {class: 'small muted'}, 'Calibrated ' + when(r.flatfield) + '. Calibrate again whenever colours drift.')]);
 
   const have = new Map(r.fringe.map((f) => [f.dpi, f]));
   put($('raven-fringe'), [
-    h('p', null, r.fringe_dpis.map((dpi) => [h('button', {disabled: !ready, onclick: (e) => ravenScan(e.target, '/api/raven/fringe', {dpi}, 'Fringe correction for ' + dpi + ' dpi saved.')},
-      'Feed the text page, then scan at ' + dpi + ' dpi' + (have.has(dpi) ? ' ✓' : '')), ' ']),
-      r.fringe.length ? h('button', {class: 'danger', onclick: (e) => { if (confirm('Remove the fringe calibration?')) act(e.target, () => api('/api/raven/reset', {what: 'fringe'}), 'Fringe calibration removed.'); }}, 'Remove calibration') : null),
-    r.fringe.length ? h('p', {class: 'hint'}, 'Saved: ' + r.fringe.map((f) => f.dpi + ' dpi (red ' + f.red.toFixed(2) + ', blue ' + f.blue.toFixed(2) + ' lines)').join(' · ')) : null]);
+    h('div', {class: 'toolbar'}, r.fringe_dpis.map((dpi) => h('button', {type: 'button', disabled: !ready, onclick: (e) => ravenScan(e.target, '/api/raven/fringe', {dpi}, 'Fringe correction for ' + dpi + ' dpi saved.')},
+      'Scan the text page at ' + dpi + ' dpi' + (have.has(dpi) ? ' ✓' : ''))),
+      r.fringe.length ? h('button', {class: 'danger', type: 'button', onclick: (e) => { if (confirm('Remove the fringe calibration?')) act(e.target, () => api('/api/raven/reset', {what: 'fringe'}), 'Fringe calibration removed.'); }}, 'Remove calibration') : null),
+    r.fringe.length ? h('p', {class: 'small muted'}, 'Saved: ' + r.fringe.map((f) => f.dpi + ' dpi (red ' + f.red.toFixed(2) + ', blue ' + f.blue.toFixed(2) + ' lines)').join(' · ')) : null]);
 
   const img = $('raven-image');
   img.hidden = !r.preview;
@@ -121,85 +157,112 @@ function renderRaven(r) {
 
 function renderPrinters(list) {
   const box = $('printers');
-  if (!list.length) { box.replaceChildren(h('p', {class: 'hint'}, 'No printers yet. "Add a printer" lists the ones this server can see.')); return; }
-  box.replaceChildren(...list.map((p) => {
+  if (!list.length) { box.replaceChildren(h('div', {class: 'card empty'}, 'No printers yet. "Add a printer" lists the ones this server can see.')); return; }
+  box.replaceChildren(table(['Printer', 'State', ''], list.map((p) => {
     const post = (action, done) => (e) => act(e.target, () => api('/api/printers/' + encodeURIComponent(p.name) + '/' + action, {}), done);
-    const state = p.state === 'paused' ? tag('paused', 'warn') : p.state === 'printing' ? tag('printing', 'good') : tag('ready', 'good');
-    return h('div', {class: 'item'},
-      h('div', {class: 'what'},
-        h('strong', null, p.description || p.name), state,
-        p.default && tag('default'), p.shared ? tag('shared') : tag('not shared', 'warn'),
-        p.jobs ? tag(p.jobs + (p.jobs === 1 ? ' job' : ' jobs') + ' waiting') : null,
-        h('small', null, p.name + (p.location ? ' · ' + p.location : '') + (p.model ? ' · ' + p.model : '')),
-        h('small', null, p.uri),
-        p.detail && h('small', null, p.detail)),
-      h('div', {class: 'actions'},
-        h('button', {onclick: post('test', 'Test page sent to ' + p.name + '.')}, 'Test page'),
-        p.state === 'paused' ? h('button', {onclick: post('resume')}, 'Resume') : h('button', {onclick: post('pause')}, 'Pause'),
-        h('button', {onclick: post(p.shared ? 'unshare' : 'share')}, p.shared ? 'Stop sharing' : 'Share'),
-        !p.default && h('button', {onclick: post('default')}, 'Make default'),
-        p.jobs ? h('button', {onclick: post('cancel')}, 'Cancel jobs') : null,
-        h('button', {class: 'danger', onclick: (e) => { if (confirm('Remove the printer "' + p.name + '"?')) post('delete', 'Removed ' + p.name + '.')(e); }}, 'Remove')));
-  }));
+    const state = p.state === 'paused' ? badge('paused', 'warn') : p.state === 'printing' ? badge('printing', 'ok') : badge('ready', 'ok');
+    return h('tr', null,
+      h('td', null, h('strong', null, p.description || p.name),
+        sub(p.name + (p.location ? ' · ' + p.location : '') + (p.model ? ' · ' + p.model : '')),
+        sub(p.uri), p.detail && sub(p.detail)),
+      h('td', null, state, p.default && badge('default'), p.shared ? badge('shared') : badge('not shared', 'warn'),
+        p.jobs ? badge(p.jobs + (p.jobs === 1 ? ' job' : ' jobs') + ' waiting') : null),
+      h('td', null, h('div', {class: 'actions'},
+        h('button', {type: 'button', onclick: post('test', 'Test page sent to ' + p.name + '.')}, 'Test page'),
+        p.state === 'paused' ? h('button', {type: 'button', onclick: post('resume')}, 'Resume') : h('button', {type: 'button', onclick: post('pause')}, 'Pause'),
+        h('button', {type: 'button', onclick: post(p.shared ? 'unshare' : 'share')}, p.shared ? 'Stop sharing' : 'Share'),
+        !p.default && h('button', {type: 'button', onclick: post('default')}, 'Make default'),
+        p.jobs ? h('button', {type: 'button', onclick: post('cancel')}, 'Cancel jobs') : null,
+        h('button', {class: 'danger', type: 'button', onclick: (e) => { if (confirm('Remove the printer "' + p.name + '"?')) post('delete', 'Removed ' + p.name + '.')(e); }}, 'Remove'))));
+  })));
 }
 
 function renderUsb(usb) {
   const box = $('usb');
   if (!usb.passed_in) {
-    box.replaceChildren(h('p', {class: 'error'}, 'No USB devices are passed into this container. On the Proxmox host run pve-printserver-setup.sh <ctid>, then restart the container.'));
+    box.replaceChildren(h('div', {class: 'notice error'}, 'No USB devices are passed into this container. On the Proxmox host run pve-printserver-setup.sh <ctid>, then restart the container.'));
   } else if (!usb.devices.length) {
-    box.replaceChildren(h('p', {class: 'hint'}, 'Nothing is plugged in (or the host passes nothing through).'));
+    box.replaceChildren(h('div', {class: 'card empty'}, 'Nothing is plugged in (or the host passes nothing through).'));
   } else {
-    box.replaceChildren(...usb.devices.map((d) => h('div', {class: 'item'},
-      h('div', {class: 'what'}, h('strong', null, d.label), d.usable ? tag('usable', 'good') : tag('not usable', 'bad'),
-        h('small', null, 'ID ' + d.id + (d.usable ? '' : ' · the host has not opened this device to the container: on the host run  sh pve-printserver-setup.sh <ctid> ' + d.vendor + '  and replug it')))))); 
+    box.replaceChildren(table(['Device', 'ID', 'Usable'], usb.devices.map((d) => h('tr', null,
+      h('td', null, h('strong', null, d.label),
+        !d.usable && sub('The host has not opened this device to the container: on the host run  sh pve-printserver-setup.sh <ctid> ' + d.vendor + '  and replug it.')),
+      h('td', {class: 'mono'}, d.id),
+      h('td', null, d.usable ? badge('usable', 'ok') : badge('not usable', 'danger'))))));
   }
 }
 
 function renderServices(list) {
-  $('services').replaceChildren(...list.map((s) => h('div', {class: 'item'},
-    h('div', {class: 'what'}, h('strong', null, s.unit), tag(s.state, s.state === 'active' ? 'good' : s.state === 'inactive' ? 'warn' : 'bad')),
-    h('div', {class: 'actions'},
-      h('button', {onclick: async (e) => {
+  $('services').replaceChildren(table(['Service', 'State', ''], list.map((s) => h('tr', null,
+    h('td', {class: 'mono'}, s.unit),
+    h('td', null, badge(s.state, s.state === 'active' ? 'ok' : s.state === 'inactive' ? 'warn' : 'danger')),
+    h('td', null, h('div', {class: 'actions'},
+      h('button', {type: 'button', title: 'Show its last log lines', onclick: async (e) => {
         e.target.disabled = true;
         try { const r = await api('/api/logs?unit=' + encodeURIComponent(s.unit)); $('logs').textContent = r.text || 'No log lines.'; $('logs').hidden = false; }
         catch (err) { say('error', err.message); }
         e.target.disabled = false;
       }}, 'Log'),
-      h('button', {onclick: (e) => act(e.target, () => api('/api/services/' + s.unit + '/restart', {}), 'Restarted ' + s.unit + '.')}, 'Restart')))));
+      h('button', {type: 'button', onclick: (e) => act(e.target, () => api('/api/services/' + s.unit + '/restart', {}), 'Restarted ' + s.unit + '.')}, 'Restart')))))));
 }
 
 function renderTailscale(t) {
   const box = $('tailscale');
-  if (t.state === 'no-device') box.replaceChildren(h('p', {class: 'hint'}, 'Not available: the Proxmox host has not passed /dev/net/tun into this container (pve-printserver-setup.sh does that).'));
-  else if (t.state === 'Running') box.replaceChildren(h('p', null, 'Connected as ', h('strong', null, t.name || '?'), ' · ' + t.addresses.join(' · ')),
-    h('p', {class: 'hint'}, 'From your tailnet: this page at https://' + (t.name || '<name>') + '/ , printers at ipp://' + (t.name || '<name>') + ':631/printers/<printer name>'));
-  else box.replaceChildren(h('p', null, 'Not connected. In the container run ', h('code', null, 'tailscale up'), ' and open the link it prints.'));
+  if (t.state === 'no-device') box.replaceChildren(h('p', {class: 'muted'}, 'Not available: the Proxmox host has not passed /dev/net/tun into this container (pve-printserver-setup.sh does that).'));
+  else if (t.state === 'Running') box.replaceChildren(h('p', null, badge('connected', 'ok'), ' as ', h('strong', null, t.name || '?'), ' · ' + t.addresses.join(' · ')),
+    h('p', {class: 'small muted'}, 'From your tailnet: this page at https://' + (t.name || '<name>') + '/ , printers at ipp://' + (t.name || '<name>') + ':631/printers/<printer name>'));
+  else box.replaceChildren(h('p', null, 'Not connected. In the container run ', h('span', {class: 'mono'}, 'tailscale up'), ' and open the link it prints.'));
 }
 
+// --- Updates: the page asks, printserver-update (root) does --------------------
 function renderUpdate(u) {
-  const lines = [h('p', null, 'Installed: ', h('strong', null, u.installed || 'unknown'),
-    u.latest && u.latest !== u.installed ? [' · latest: ', h('strong', null, u.latest)] : null,
-    u.running ? tag('installing…', 'warn') : u.state === 'available' ? tag('update available', 'warn') : u.state === 'current' ? tag('up to date', 'good') : u.state === 'error' ? tag('check failed', 'bad') : null)];
-  if (u.message) lines.push(h('p', {class: u.state === 'error' ? 'error' : 'hint'}, u.message));
-  if (u.checked_at) lines.push(h('p', {class: 'hint'}, 'Last checked ' + new Date(u.checked_at).toLocaleString()));
-  $('update').replaceChildren(...lines);
-  $('update-install').hidden = u.state !== 'available' || u.running;
+  const running = u.running;
+  const kind = running ? '' : u.state === 'error' ? 'error' : u.state === 'available' ? 'warn' : u.state === 'ok' ? 'ok' : '';
+  const text = running ? (u.state === 'running' && u.message ? u.message : 'Looking for a new release…')
+    : u.message || 'No update check has run yet.';
+  put($('update-notice'), [h('div', {class: 'notice ' + kind, role: 'status'}, text,
+    u.state === 'available' && !running ? ' Press "Check now" to install it.' : null)]);
+  $('update-installed').textContent = u.installed || 'unknown';
+  $('update-latest').textContent = u.latest || '–';
+  $('update-checked').textContent = u.checked_at ? new Date(u.checked_at).toLocaleString() : 'never';
+  $('update-run').disabled = running;
+  $('update-run').textContent = running ? 'Working…' : 'Check now';
+  $('update-auto').checked = !!u.auto;
+  if (running) waitForUpdate();
+}
+
+let waiting = null;
+// While the updater works, follow it; the admin page restarts when a new version is installed.
+function waitForUpdate() {
+  if (waiting) return;
+  const was = current && current.update.installed;
+  let tries = 0;
+  waiting = setInterval(async () => {
+    tries += 1;
+    try {
+      const s = await fetch('/api/state').then((r) => (r.ok ? r.json() : null));
+      if (!s) return;
+      if (s.update.installed !== was) { clearInterval(waiting); location.reload(); return; }
+      current = s;
+      if (!s.update.running || tries > 400) { clearInterval(waiting); waiting = null; renderUpdate(s.update); return; }
+      renderUpdate(s.update);
+    } catch (e) { /* the page is restarting */ }
+  }, 3000);
 }
 
 // --- adding a printer -------------------------------------------------------
 async function findPrinters(button) {
   $('add-panel').hidden = false;
-  $('devices').replaceChildren(h('p', {class: 'hint'}, 'Looking for printers (about ten seconds)…'));
+  $('devices').replaceChildren(h('p', {class: 'muted'}, 'Looking for printers (about ten seconds)…'));
   button.disabled = true;
   try {
     const r = await api('/api/devices');
     const used = new Set((current ? current.printers : []).map((p) => p.uri));
-    if (!r.devices.length) $('devices').replaceChildren(h('p', {class: 'hint'}, 'None found. Check "USB devices" below, or enter a network printer\'s address.'));
-    else $('devices').replaceChildren(...r.devices.map((d) => h('div', {class: 'item'},
-      h('div', {class: 'what'}, h('strong', null, d.info), d.driverless && tag('driverless'), used.has(d.uri) && tag('already added'), h('small', null, d.uri)),
-      h('div', {class: 'actions'}, h('button', {onclick: () => openForm(d)}, 'Add')))));
-  } catch (e) { $('devices').replaceChildren(h('p', {class: 'error'}, e.message)); }
+    if (!r.devices.length) $('devices').replaceChildren(h('div', {class: 'card empty'}, 'None found. Check USB devices, or enter a network printer\'s address.'));
+    else $('devices').replaceChildren(table(['Printer', ''], r.devices.map((d) => h('tr', null,
+      h('td', null, h('strong', null, d.info), ' ', d.driverless && badge('driverless', 'ok'), used.has(d.uri) && badge('already added'), sub(d.uri)),
+      h('td', null, h('button', {type: 'button', onclick: () => openForm(d)}, 'Add'))))));
+  } catch (e) { $('devices').replaceChildren(h('div', {class: 'notice error'}, e.message)); }
   button.disabled = false;
 }
 
@@ -227,14 +290,46 @@ async function searchDrivers(preferDriverless) {
   sel.selectedIndex = 0;
 }
 
+// The address to paste in Ledger (Auto sort → Scan tab → the scanner's address), or any AirScan app.
+function copyButton(text) {
+  return h('button', {type: 'button', onclick: async (e) => {
+    try { await navigator.clipboard.writeText(text); e.target.textContent = 'Copied'; }
+    catch (err) { getSelection().selectAllChildren(e.target.previousSibling); e.target.textContent = 'Press Ctrl+C'; }
+    setTimeout(() => { e.target.textContent = 'Copy'; }, 2000);
+  }}, 'Copy');
+}
+function ledgerAddresses(list) {
+  const line = (url) => h('div', {class: 'copy'}, h('span', {class: 'mono'}, url), copyButton(url));
+  return [h('h2', null, 'Scanning into Ledger'),
+    h('p', {class: 'small muted'}, 'In Ledger: Auto sort → Scan → enter the scanner\'s address (an admin), then scan from any device. "Find scanners" there finds these too when Ledger is on the same network.'),
+    table(['Scanner', 'Address', 'On the tailnet'], list.map((s) => h('tr', null,
+      h('td', null, h('strong', null, s.name)), h('td', null, line(s.url)), h('td', null, s.tailscale ? line(s.tailscale) : h('span', {class: 'muted'}, '–')))))];
+}
+
 // --- wiring -----------------------------------------------------------------
 $('login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  $('login-error').textContent = '';
-  try { await api('/api/login', {password: $('login-password').value}); $('login-password').value = ''; await load(); }
-  catch (err) { $('login-error').textContent = err.message; }
+  say('login-error', '');
+  try {
+    const r = await api('/api/login', {password: $('login-password').value});
+    $('login-password').value = '';
+    if (r.must_change) showChoose(true); else await load();
+  } catch (err) { say('login-error', err.message); }
 });
-$('logout').addEventListener('click', async () => { try { await api('/api/logout', {}); } catch (e) { /* logged out either way */ } showLogin(); });
+$('choose-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  say('choose-error', '');
+  if ($('pw-new').value !== $('pw-again').value) { say('choose-error', 'The two new passwords are not the same.'); return; }
+  try {
+    await api('/api/password', {current: $('pw-current').value, new: $('pw-new').value});
+    for (const id of ['pw-current', 'pw-new', 'pw-again']) $(id).value = '';
+    await load();
+    say('notice', 'Password saved.');
+  } catch (err) { say('choose-error', err.message); }
+});
+$('choose-cancel').addEventListener('click', () => { screen('app'); });
+$('change-password').addEventListener('click', () => showChoose(false));
+$('logout').addEventListener('click', async () => { try { await api('/api/logout', {}); } catch (e) { /* signed out either way */ } showLogin(); });
 $('find-printers').addEventListener('click', (e) => findPrinters(e.target));
 $('manual').addEventListener('click', () => openForm(null));
 $('add-cancel').addEventListener('click', () => { $('add-form').hidden = true; });
@@ -248,60 +343,31 @@ $('add-form').addEventListener('submit', (e) => {
     $('add-form').hidden = true; $('add-panel').hidden = true;
   }, 'Added ' + name + '.');
 });
-// The address to paste in Ledger (Auto sort → Scan tab → the scanner's address), or any AirScan app.
-function copyButton(text) {
-  return h('button', {onclick: async (e) => {
-    try { await navigator.clipboard.writeText(text); e.target.textContent = 'Copied'; }
-    catch (err) { getSelection().selectAllChildren(e.target.previousSibling); e.target.textContent = 'Press Ctrl+C'; }
-    setTimeout(() => { e.target.textContent = 'Copy'; }, 2000);
-  }}, 'Copy');
-}
-function ledgerAddresses(list) {
-  const line = (label, url) => h('div', {class: 'actions'}, h('small', null, label), h('code', null, url), copyButton(url));
-  return h('div', {class: 'ledger'},
-    h('h3', null, 'Scanning into Ledger'),
-    h('p', {class: 'hint'}, 'In Ledger: Auto sort → Scan → enter the scanner\'s address (an admin), then scan from any device. "Find scanners" there finds these too when Ledger is on the same network.'),
-    list.map((s) => h('div', {class: 'item'}, h('div', {class: 'what'}, h('strong', null, s.name),
-      line('Address', s.url), s.tailscale ? line('On the tailnet', s.tailscale) : null))));
-}
 $('find-scanners').addEventListener('click', async (e) => {
   e.target.disabled = true;
-  $('scanners').replaceChildren(h('p', {class: 'hint'}, 'Looking for scanners…'));
+  $('scanners').replaceChildren(h('p', {class: 'muted'}, 'Looking for scanners…'));
   try {
     const r = await api('/api/scanners');
-    const rows = r.scanners.map((s) => h('div', {class: 'item'}, h('div', {class: 'what'}, h('strong', null, (s.vendor + ' ' + s.model).trim()), tag(s.kind), h('small', null, s.device))));
-    if (r.ledger && r.ledger.length) rows.unshift(ledgerAddresses(r.ledger), ...(r.scanners.length ? [h('h3', null, 'Scanners the server sees')] : []));
-    if (r.driverless) rows.push(h('h3', null, 'Driverless USB devices (shared directly)'), h('pre', null, r.driverless));
-    $('scanners').replaceChildren(...(rows.length ? rows : [h('p', {class: 'hint'}, 'No scanner found. Check "USB devices" below, then "Rescan devices".')]));
-  } catch (err) { $('scanners').replaceChildren(h('p', {class: 'error'}, err.message)); }
+    const out = [];
+    if (r.ledger && r.ledger.length) out.push(...ledgerAddresses(r.ledger));
+    if (r.scanners.length) out.push(h('h2', null, 'Scanners the server sees'), table(['Scanner', 'Kind', 'Device'], r.scanners.map((s) => h('tr', null,
+      h('td', null, h('strong', null, (s.vendor + ' ' + s.model).trim())), h('td', null, badge(s.kind)), h('td', {class: 'mono small'}, s.device)))));
+    if (r.driverless) out.push(h('h2', null, 'Driverless USB devices (shared directly)'), h('pre', {class: 'log'}, r.driverless));
+    $('scanners').replaceChildren(...(out.length ? out : [h('div', {class: 'card empty'}, 'No scanner found. Check USB devices, then "Rescan devices".')]));
+  } catch (err) { $('scanners').replaceChildren(h('div', {class: 'notice error'}, err.message)); }
   e.target.disabled = false;
 });
 $('raven-preview').addEventListener('click', (e) => ravenScan(e.target, '/api/raven/preview', {}, 'Test scan done: see it below.'));
 $('rescan').addEventListener('click', (e) => act(e.target, () => api('/api/rescan', {}), 'Printing and scanning services restarted.'));
-$('update-check').addEventListener('click', (e) => act(e.target, () => api('/api/update/check', {})));
-$('update-install').addEventListener('click', (e) => {
-  if (!confirm('Install the update now? The admin page restarts; printing continues.')) return;
-  act(e.target, async () => { await api('/api/update/install', {}); waitForUpdate(); }, 'Installing the update. This page reloads when it is done.');
-});
-function waitForUpdate() {
-  const was = current && current.update.installed;
-  let tries = 0;
-  const t = setInterval(async () => {
-    tries += 1;
-    try {
-      const s = await api('/api/state');
-      if ((s.update.installed !== was && !s.update.running) || s.update.state === 'error' || tries > 60) { clearInterval(t); location.reload(); }
-    } catch (e) { if (e.message === 'Log in again.' || tries > 60) { clearInterval(t); location.reload(); } }
-  }, 3000);
-}
-$('password-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  say('error', '');
-  try {
-    await api('/api/password', {current: $('pw-current').value, new: $('pw-new').value});
-    $('pw-current').value = ''; $('pw-new').value = '';
-    showLogin(); $('login-error').textContent = 'Password changed. Log in with the new one.';
-  } catch (err) { say('error', err.message); }
-});
+$('update-run').addEventListener('click', (e) => act(e.target, () => api('/api/update/run', {}),
+  'Looking for a new release. If there is one it is installed, and this page reloads when it is done.'));
+$('update-auto').addEventListener('change', (e) => act(null, () => api('/api/update/auto', {on: e.target.checked}),
+  e.target.checked ? 'New releases will be installed automatically, once a night.' : 'Automatic updates are off.'));
 
-load().catch(() => showLogin());
+// First: are we signed in, and must the generated password be replaced?
+(async () => {
+  try {
+    const me = await api('/api/me');
+    if (me.must_change) showChoose(true); else await load();
+  } catch (e) { if ($('choose').hidden) showLogin(); }
+})();
