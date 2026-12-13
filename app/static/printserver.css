@@ -22,3 +22,12 @@ ol.steps li.next { color: var(--text); font-weight: 600; }
 .card .toolbar button { white-space: normal; text-align: left; }
 /* On a phone a list scrolls sideways (table-wrap) rather than squeezing its first column. */
 td:first-child { min-width: 12rem; }
+/* Settings → Backups: fields side by side that wrap on a phone. */
+.row { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-end; }
+.row label.grow { flex: 1 1 12rem; }
+.row input { width: 100%; }
+.row input.narrow { width: 7rem; }
+#backups details ol { margin: 0.4rem 0; padding-left: 1.4rem; }
+#backup-list { margin-top: 0.75rem; }
+#backup-label { overflow-wrap: anywhere; }
+#backups > details { margin-top: 0.75rem; }

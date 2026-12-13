@@ -158,6 +158,58 @@
           <p class="small muted">Signs in to this page, and to CUPS's own pages on port 631 as user <span class="mono">admin</span>.</p>
           <button type="button" id="change-password">Change password</button>
         </div>
+        <div class="card" id="backups">
+          <h2 class="first">Backups to an NFS export</h2>
+          <p class="small muted">Saves the printers (with their drivers), CUPS's settings, this page's settings and the scanner's
+            calibration to a folder on your NAS, every night and before each update. Not the admin password: a restored server
+            keeps its own.</p>
+          <div id="backup-notice"></div>
+          <form id="backup-form" class="stack">
+            <div class="row">
+              <label class="grow">Server <input id="backup-server" required placeholder="nas.local or 192.168.1.20" autocomplete="off"></label>
+              <label class="grow">Export path <input id="backup-export" required placeholder="/mnt/tank/backups" autocomplete="off"></label>
+              <label class="grow">Folder in the export <input id="backup-directory" placeholder="printserver" autocomplete="off"></label>
+            </div>
+            <div class="row">
+              <label>User id <input id="backup-uid" type="number" min="0" value="990" class="narrow"></label>
+              <label>Group id <input id="backup-gid" type="number" min="0" value="990" class="narrow"></label>
+              <label>Keep for (days) <input id="backup-keep" type="number" min="1" max="3650" value="30" required class="narrow"></label>
+            </div>
+            <p class="small muted">Shown as <span class="mono" id="backup-label">server:/export</span>. The print server connects
+              over NFSv4.2 itself (TCP port 2049), so nothing is mounted and it works in an unprivileged container. NFS has no
+              password: the files are written as the user and group ids above.</p>
+            <details>
+              <summary class="small">Setting up the export (TrueNAS and others)</summary>
+              <ol class="small">
+                <li>Turn on NFSv4 for the NFS service (TrueNAS: <strong>System → Services → NFS</strong>, enable NFSv4). The print server needs NFS 4.2.</li>
+                <li>Limit the export to this container's IP address (TrueNAS: <strong>Hosts</strong> or <strong>Networks</strong>).</li>
+                <li>Set <strong>Mapall User/Group</strong> to a NAS user of its own that owns only this dataset, so the files belong to it
+                  whatever ids are sent; or put that user's ids above.</li>
+                <li>Leave <strong>Allow non-root mount</strong> off: the print server connects from a reserved port, as the NAS expects.</li>
+                <li>Add a periodic ZFS snapshot task on the dataset, so a backup deleted over NFS can still be got back.</li>
+                <li>Press <strong>Test</strong> below.</li>
+              </ol>
+            </details>
+            <div class="toolbar">
+              <button type="button" id="backup-test" title="Write and delete a small file on the export, without saving">Test</button>
+              <button class="primary" type="submit" title="Save these settings; backups then run every night">Save</button>
+              <button type="button" id="backup-run" title="Back up the printer setup to the export now">Back up now</button>
+              <span class="spacer"></span>
+              <button type="button" class="link" id="backup-clear" title="Stop backing up to this export (the backups on it stay)">Stop backing up</button>
+            </div>
+          </form>
+          <div id="backup-list"></div>
+          <details>
+            <summary class="small">Restoring a backup</summary>
+            <ol class="small">
+              <li>Press <strong>Download</strong> beside the backup above: you get one <span class="mono">.tar.gz</span> file.</li>
+              <li>Copy it into the container, e.g. on the Proxmox host:
+                <span class="mono">pct push &lt;ctid&gt; printserver-….tar.gz /root/backup.tar.gz</span></li>
+              <li>In the container, as root: <span class="mono">printserver-backup restore /root/backup.tar.gz</span>.
+                It puts back the printers, CUPS's settings and the calibration, and restarts CUPS and the scanners.</li>
+            </ol>
+          </details>
+        </div>
         <div class="card">
           <h2 class="first" id="theme-label">Theme</h2>
           <div class="segmented" role="radiogroup" aria-labelledby="theme-label">

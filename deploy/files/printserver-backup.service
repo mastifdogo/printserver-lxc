@@ -1,0 +1,16 @@
+# /etc/systemd/system/printserver-backup.service
+# Backs up the printer setup (/etc/cups, /etc/printserver, the scanner
+# calibration) to the NFS export set on the admin page (Settings → Backups),
+# when the page asks (printserver-backup.path: "Back up now") or once a
+# night (printserver-backup.timer). Does nothing while no export is set. Runs
+# as root: /etc/cups is root's, and NFS servers expect a reserved port.
+[Unit]
+Description=Print server: back up the printer setup to the NFS export
+Wants=network-online.target
+After=network-online.target printserver-firstboot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/printserver-backup
+TimeoutStartSec=15min
+Nice=10

@@ -1,0 +1,11 @@
+# /etc/systemd/system/printserver-backup.path: starts the backup the moment
+# the admin page writes its request file ("Back up now").
+[Unit]
+Description=Print server: back up when the admin page asks
+
+[Path]
+PathExists=/var/lib/printserver/backup-config/run-now
+Unit=printserver-backup.service
+
+[Install]
+WantedBy=paths.target

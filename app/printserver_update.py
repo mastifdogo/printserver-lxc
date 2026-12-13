@@ -65,7 +65,7 @@ STATUS_FILE = os.path.join(STATUS_DIR, "status.json")
 # (install.sh doesn't change them); they go in the backup instead.
 PROGRAMS = [
     "usr/local/lib/printserver", "usr/local/share/printserver",
-    "usr/local/sbin/printserver-admin", "usr/local/sbin/printserver-update",
+    "usr/local/sbin/printserver-admin", "usr/local/sbin/printserver-update", "usr/local/sbin/printserver-backup",
     "usr/local/sbin/printserver-firstboot", "usr/local/bin/printserver-status",
     "usr/local/bin/airsaned",
     "etc/systemd/system/printserver-*.service", "etc/systemd/system/printserver-*.timer",
@@ -255,6 +255,28 @@ def backup(tag):
     return path
 
 
+def backup_to_nfs(installed, latest):
+    """A copy on the NFS export too, when one is set on the admin page (printserver_backup).
+    A failure there doesn't stop the update: the local backup above was made."""
+    try:
+        import printserver_backup
+    except ImportError:
+        return ""
+    if not printserver_backup.load_settings():
+        return ""
+    try:
+        message = printserver_backup.backup_now("before updating %s to %s" % (installed, latest))
+        printserver_backup.write_status("ok", message)
+        return " and on the NFS export"
+    except Exception as e:  # noqa: BLE001 - whatever went wrong, the update goes on
+        log("the backup to the NFS export failed: %s" % e)
+        try:
+            printserver_backup.write_status("error", "The backup before the update failed: %s" % e)
+        except OSError:
+            pass
+        return " (the copy on the NFS export failed: see Settings → Backups)"
+
+
 def keep_copy():
     path = os.path.join(CACHE, "previous.tar.gz")
     tar_paths(path, existing(PROGRAMS))
@@ -326,6 +348,7 @@ def install(repo):
             copy = keep_copy()
         except OSError as e:
             raise UpdateError("the backup failed, so nothing was installed: %s" % e)
+        offsite = backup_to_nfs(installed, latest)
         write_status("running", "Installing %s…" % latest, latest=latest)
         p = subprocess.run(["sh", os.path.join(root, "deploy", "install.sh")], cwd=root)
         if p.returncode != 0:
@@ -339,7 +362,7 @@ def install(repo):
             raise UpdateError("%s did not start correctly; %s was put back" % (latest, installed))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    write_status("ok", "Installed %s (was %s). The printer setup from before is in %s." % (latest, installed, saved),
+    write_status("ok", "Installed %s (was %s). The printer setup from before is in %s%s." % (latest, installed, saved, offsite),
                  latest=latest, previous=installed)
     return True
 

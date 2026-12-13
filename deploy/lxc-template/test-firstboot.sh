@@ -43,7 +43,7 @@ chroot "$rootfs" sh -euc '
 	cupsd -t
 	! ldd /usr/local/bin/airsaned | grep "not found"
 	grep -q "= all" /etc/ipp-usb/ipp-usb.conf
-	for u in printserver-firstboot printserver-admin printserver-update.timer printserver-update.path cups avahi-daemon airsaned ipp-usb-standalone tailscaled ssh; do
+	for u in printserver-firstboot printserver-admin printserver-update.timer printserver-update.path printserver-backup.timer printserver-backup.path cups avahi-daemon airsaned ipp-usb-standalone tailscaled ssh; do
 		printf "%s: " "$u"; systemctl is-enabled "$u"
 	done
 	! systemctl is-enabled printserver-update-check.timer 2>/dev/null

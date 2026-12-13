@@ -1,0 +1,12 @@
+# /etc/systemd/system/printserver-backup.timer: the nightly backup to the NFS
+# export, when one is set on the admin page.
+[Unit]
+Description=Print server: nightly backup to the NFS export
+
+[Timer]
+OnCalendar=*-*-* 02:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -28,6 +28,8 @@ install -d -m 0755 /etc/printserver
 # The updater: what the admin page asks for, what the updater says back, and
 # its root-only downloads and copies (printserver_update.py).
 install -d -m 0750 /var/lib/printserver/update-config /var/lib/printserver/update-status
+# Backups to an NFS export: the same arrangement (printserver_backup.py).
+install -d -m 0750 /var/lib/printserver/backup-config /var/lib/printserver/backup-status
 install -d -m 0700 /var/cache/printserver-update
 # Where updates come from: root's file, never something the page writes.
 # PRINTSERVER_UPDATE_REPO=owner/name sh deploy/install.sh changes it (a fork).
@@ -56,7 +58,7 @@ rm -rf "$lib.old"
 # The Raven Compact's calibration tools sit beside the admin page that runs them.
 mkdir -p "$lib/raven"
 cp "$dep/raven/make-flatfield.py" "$dep/raven/measure-color-fringe.py" "$lib/raven/"
-for prog in admin update; do
+for prog in admin update backup; do
 	printf '#!/bin/sh\nexec python3 %s/printserver_%s.py "$@"\n' "$lib" "$prog" >"/usr/local/sbin/printserver-$prog"
 	chmod 0755 "/usr/local/sbin/printserver-$prog"
 done
@@ -72,7 +74,7 @@ if [ -e /etc/systemd/system/printserver-update-check.timer ]; then
 	rm -f /var/lib/printserver/update-status.json
 fi
 for unit in printserver-admin.service printserver-update.service printserver-update.timer \
-	printserver-update.path ipp-usb-standalone.service; do
+	printserver-update.path printserver-backup.service printserver-backup.timer printserver-backup.path ipp-usb-standalone.service; do
 	install -m 0644 "$dep/files/$unit" "/etc/systemd/system/$unit"
 done
 install -m 0644 "$dep/lxc-template/printserver-firstboot.service" /etc/systemd/system/printserver-firstboot.service
@@ -154,11 +156,11 @@ fi
 [ -f "$src/VERSION" ] && install -m 0644 "$src/VERSION" "$share/version"
 
 systemctl enable printserver-firstboot.service printserver-admin.service printserver-update.timer \
-	printserver-update.path ipp-usb-standalone.service >/dev/null 2>&1 || true
+	printserver-update.path printserver-backup.timer printserver-backup.path ipp-usb-standalone.service >/dev/null 2>&1 || true
 
 if [ -d /run/systemd/system ]; then
 	systemctl daemon-reload
-	systemctl start printserver-update.timer printserver-update.path || true
+	systemctl start printserver-update.timer printserver-update.path printserver-backup.timer printserver-backup.path || true
 	[ "$first_install" = 1 ] && ! grep -q 'Admin page' /etc/motd 2>/dev/null && sed -i 's|^  What the server sees:|  Admin page: https://<address>/        same login\n  What the server sees:|' /etc/motd 2>/dev/null || true
 	systemctl try-restart airsaned.service || true
 	# Last. (The updater restarts it as well, and waits for it to answer.)

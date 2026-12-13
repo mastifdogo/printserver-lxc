@@ -18,15 +18,19 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import nfs_client as nfs
+import printserver_backup as backup
 import printserver_raven as raven
 
 ETC = os.environ.get("PRINTSERVER_ETC", "/etc/printserver")
@@ -400,6 +404,56 @@ def ask_updater(what, value=None):
     os.replace(path + ".new", path)
 
 
+def backup_info():
+    """Settings → Backups: the saved NFS export and what the last backup said.
+    The backup itself runs in printserver-backup.service (root's oneshot);
+    this page only saves the settings and asks (backup-config/run-now)."""
+    settings = backup.load_settings()
+    status = backup.read_status()
+    requested = os.path.exists(os.path.join(backup.CONFIG_DIR, "run-now"))
+    label = ""
+    if settings:
+        t, errors = nfs.check_target(settings.get("server", ""), settings.get("export", ""), settings.get("directory", ""))
+        label = "" if errors else nfs.label(t)
+    return {"settings": settings, "label": label, "status": status,
+            "running": requested or status.get("state") == "running"}
+
+
+def backup_form(body):
+    """The Backups form as nfs_client wants it, or Refused naming the fields."""
+    t, errors = nfs.check_target(str(body.get("server") or "").strip(), str(body.get("export") or "").strip(),
+                                 str(body.get("directory") or "").strip(), body.get("uid", 990), body.get("gid", 990),
+                                 body.get("keep_days", 30))
+    if errors:
+        raise Refused(" ".join("%s %s." % (FIELD_NAMES.get(k, k).capitalize(), v) for k, v in errors.items()))
+    return t
+
+
+FIELD_NAMES = {"server": "server", "export": "export path", "directory": "folder in the export", "uid": "user id",
+               "gid": "group id", "keep_days": "days to keep"}
+
+
+def backup_list():
+    t = backup.target(backup.load_settings() or {})
+    return [dict(b) for b in nfs.list_backups(t, prefixes=[backup.PREFIX], limit=20)]
+
+
+def backup_download(name):
+    """One backup's printserver-config.tar.gz, fetched from the export."""
+    settings = backup.load_settings()
+    if not settings:
+        raise Refused("No NFS export is set.")
+    work = tempfile.mkdtemp(prefix="printserver-fetch-")
+    try:
+        nfs.fetch_backup(backup.target(settings), name, os.path.join(work, "backup"), prefixes=[backup.PREFIX])
+        with open(os.path.join(work, "backup", backup.ARCHIVE), "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        raise Refused("That folder holds no %s." % backup.ARCHIVE)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def state():
     return {
         "hostname": socket.gethostname(),
@@ -412,6 +466,7 @@ def state():
         "password_file": os.path.exists(PW_FILE),
         "must_change": os.path.exists(MUST_CHANGE),
         "raven": raven.status(),
+        "backup": backup_info(),
     }
 
 
@@ -613,11 +668,18 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_body(200, f.read(), "image/png")
                 except OSError:
                     self.send_json({"error": "No test scan yet."}, 404)
+            elif url.path == "/api/backup/list":
+                self.send_json({"backups": backup_list()})
+            elif url.path == "/api/backup/download":
+                name = (q.get("name") or [""])[0]
+                data = backup_download(name)
+                self.send_body(200, data, "application/gzip", extra=[
+                    ("Content-Disposition", 'attachment; filename="%s.tar.gz"' % name)])
             elif url.path == "/api/logs":
                 self.send_json({"text": logs((q.get("unit") or [""])[0])})
             else:
                 self.send_json({"error": "Not found."}, 404)
-        except Refused as e:
+        except (Refused, backup.BackupError, nfs.NfsError) as e:
             self.send_json({"error": str(e)}, 400)
 
     do_HEAD = do_GET
@@ -660,7 +722,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             self.send_json(self.change(url.path, body) or {"ok": True})
-        except (Refused, raven.RavenError) as e:
+        except (Refused, raven.RavenError, backup.BackupError, nfs.NfsError) as e:
             self.send_json({"error": str(e)}, 400)
 
     def login(self, body):
@@ -717,6 +779,21 @@ class Handler(BaseHTTPRequestHandler):
             return raven.preview()
         elif parts == ["raven", "reset"]:
             raven.reset(str(body.get("what") or ""))
+        elif parts == ["backup", "settings"]:
+            t = backup_form(body)
+            backup.save_settings({"server": t.server, "export": t.export, "directory": t.directory,
+                                  "uid": t.uid, "gid": t.gid, "keep_days": t.keep_days})
+        elif parts == ["backup", "clear"]:
+            backup.clear_settings()
+        elif parts == ["backup", "test"]:
+            ok, message, _ = nfs.test_target(backup_form(body), app="The print server")
+            return {"ok": ok, "message": message}
+        elif parts == ["backup", "run"]:
+            if not backup.load_settings():
+                raise Refused("Save an NFS export first.")
+            os.makedirs(backup.CONFIG_DIR, mode=0o750, exist_ok=True)
+            with open(os.path.join(backup.CONFIG_DIR, "run-now"), "w"):
+                pass
         elif parts == ["update", "run"]:
             ask_updater("run-now")
         elif parts == ["update", "auto"]:

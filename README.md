@@ -116,7 +116,7 @@ into the Proxmox host into a network one:
 | USB devices | What the host passes in, and whether the container may use each device. "Rescan devices" after plugging something in. |
 | Services | State, last log lines and a restart button for each. |
 | Tailscale | Whether the server is on your tailnet, and its address there. |
-| Settings | Changes the password of this page and of CUPS's own pages (user `admin`, port 631), which still work for anything this page doesn't cover; light or dark look (also the sidebar's Theme button). |
+| Settings | Changes the password of this page and of CUPS's own pages (user `admin`, port 631), which still work for anything this page doesn't cover; backups to an NFS export ([Backups](#backups)); light or dark look (also the sidebar's Theme button). |
 | Updates | The installed version, the newest release, "Check now" and automatic updates. |
 
 Lost the password: `pct exec <ctid> -- printserver-admin reset-password`
@@ -184,6 +184,38 @@ and it does not update Debian's packages (CUPS, Tailscale): for those,
 
 A container made from v0.0.0 has no admin page or updater; the release
 notes have the one command that adds them.
+
+## Backups
+
+**Settings → Backups to an NFS export** on the admin page backs up the
+printer setup to a folder on your NAS every night (around 02:00) and before
+each update, as Ledger does. Fill in the NAS's address, the export path (e.g.
+`/mnt/tank/backups`), a folder inside it, and the user and group ids the
+files are written as; press **Test**, then **Save**. **Back up now** makes one
+at once. The page lists the newest backups on the export, each a folder
+`printserver-<date>_<time><zone>` holding `printserver-config.tar.gz`; older
+ones than the days to keep are removed.
+
+- What is in it: `/etc/cups` (the printers, their drivers/PPDs,
+  `cupsd.conf`), `/etc/printserver` and the Raven Compact's calibration
+  (`/etc/sane.d/raven-compact-*.txt`). Not in it: the admin password's hash
+  and CUPS's TLS key, which belong to one container. A restored server keeps
+  its own password.
+- Nothing is mounted: the server speaks NFSv4.2 itself (TCP 2049), from a
+  reserved port, so it works in an unprivileged container and the NAS can
+  leave **Allow non-root mount** off. NFS has no password: limit the export
+  to this container's address, and give it a **Mapall** user of its own.
+- The page only saves the settings (`/etc/printserver/backup.json`) and asks
+  (`/var/lib/printserver/backup-config/run-now`); the backup itself is
+  `printserver-backup.service`, a root oneshot started by
+  `printserver-backup.path` and `printserver-backup.timer`. Its log:
+  `journalctl -u printserver-backup`. By hand: `printserver-backup now`.
+
+**Restoring:** press **Download** beside a backup, copy the file into the
+container (on the Proxmox host:
+`pct push <ctid> printserver-….tar.gz /root/backup.tar.gz`), then in the
+container `printserver-backup restore /root/backup.tar.gz`. It puts back only
+the files listed above and restarts CUPS and the scanners.
 
 ## Tailscale
 
@@ -254,9 +286,9 @@ pointing at a commit on `main`; the workflow deletes that branch afterwards.
 - A suffix (`v0.4.0-rc.1`) makes a pre-release, which servers don't install.
 - Running it again for the same tag replaces the release's files.
 
-The container holds nothing worth backing up except the printer queues in
-`/etc/cups`; SSH keys, the TLS key and the admin password are made by each
-container at its first boot.
+The container holds nothing worth backing up except the printer setup, which
+[Backups](#backups) saves to an NFS export; SSH keys, the TLS key and the
+admin password are made by each container at its first boot.
 
 The admin page (`app/`) is Python's standard library and plain JavaScript,
 with nothing to install or build. It runs as root inside the container,

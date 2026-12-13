@@ -97,6 +97,7 @@ async function load() {
   renderTailscale(s.tailscale);
   renderUpdate(s.update);
   renderRaven(s.raven);
+  renderBackup(s.backup);
   showPage();
 }
 
@@ -250,6 +251,70 @@ function waitForUpdate() {
   }, 3000);
 }
 
+// --- Settings → Backups: the page saves and asks, printserver-backup (root) does ---
+let backupFilled = false;
+let backupListed = false;
+const BACKUP_FIELDS = {server: 'backup-server', export: 'backup-export', directory: 'backup-directory', uid: 'backup-uid', gid: 'backup-gid', keep_days: 'backup-keep'};
+function backupForm() {
+  const f = {};
+  for (const [k, id] of Object.entries(BACKUP_FIELDS)) f[k] = ['uid', 'gid', 'keep_days'].includes(k) ? Number($(id).value) : $(id).value.trim();
+  return f;
+}
+function backupLabel() {
+  const f = backupForm();
+  $('backup-label').textContent = (f.server || 'server') + ':' + (f.export || '/export') + (f.directory ? '/' + f.directory.replace(/^\/+/, '') : '');
+}
+function renderBackup(b) {
+  if (!b) return;
+  if (!backupFilled && b.settings) {
+    for (const [k, id] of Object.entries(BACKUP_FIELDS)) if (b.settings[k] != null) $(id).value = b.settings[k];
+    backupFilled = true;
+  }
+  backupLabel();
+  const st = b.status || {};
+  const kind = b.running ? '' : st.state === 'error' ? 'error' : st.state === 'ok' ? 'ok' : '';
+  const text = b.running ? 'Backing up the printer setup…'
+    : st.message ? st.message + (st.at ? ' (' + new Date(st.at).toLocaleString() + ')' : '')
+    : b.settings ? 'Saved. The first backup runs tonight, or press "Back up now".' : 'No NFS export is set: nothing is backed up off this server.';
+  put($('backup-notice'), [h('div', {class: 'notice ' + kind, role: 'status'}, text)]);
+  $('backup-run').disabled = !b.settings || b.running;
+  $('backup-run').textContent = b.running ? 'Working…' : 'Back up now';
+  $('backup-clear').hidden = !b.settings;
+  if (!b.settings) $('backup-list').replaceChildren();
+  else if (!backupListed) { backupListed = true; listBackups(); }
+  if (b.running) waitForBackup();
+}
+async function listBackups() {
+  const el = $('backup-list');
+  el.replaceChildren(h('p', {class: 'small muted'}, 'Looking at the backups on the export…'));
+  try {
+    const r = await api('/api/backup/list');
+    if (!r.backups.length) { el.replaceChildren(h('p', {class: 'empty'}, 'No backups on the export yet.')); return; }
+    el.replaceChildren(h('h2', null, 'Backups on the export'), table(['Backup', 'Size', ''], r.backups.map((b) => h('tr', null,
+      h('td', {class: 'mono'}, b.name), h('td', {class: 'num'}, size(b.size_bytes)),
+      h('td', null, h('a', {class: 'button', href: '/api/backup/download?name=' + encodeURIComponent(b.name), download: b.name + '.tar.gz',
+        title: 'Download this backup, to restore it (see "Restoring a backup")'}, 'Download'))))));
+  } catch (e) { el.replaceChildren(h('div', {class: 'notice error'}, e.message)); }
+}
+function size(n) {
+  if (n == null) return '';
+  return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+}
+let backupWaiting = null;
+function waitForBackup() {
+  if (backupWaiting) return;
+  let tries = 0;
+  backupWaiting = setInterval(async () => {
+    tries += 1;
+    try {
+      const s = await fetch('/api/state').then((r) => (r.ok ? r.json() : null));
+      if (!s) return;
+      if (!s.backup.running || tries > 200) { clearInterval(backupWaiting); backupWaiting = null; backupListed = false; }
+      renderBackup(s.backup);
+    } catch (e) { /* try again */ }
+  }, 3000);
+}
+
 // --- adding a printer -------------------------------------------------------
 async function findPrinters(button) {
   $('add-panel').hidden = false;
@@ -363,6 +428,26 @@ $('update-run').addEventListener('click', (e) => act(e.target, () => api('/api/u
   'Looking for a new release. If there is one it is installed, and this page reloads when it is done.'));
 $('update-auto').addEventListener('change', (e) => act(null, () => api('/api/update/auto', {on: e.target.checked}),
   e.target.checked ? 'New releases will be installed automatically, once a night.' : 'Automatic updates are off.'));
+for (const id of Object.values(BACKUP_FIELDS)) $(id).addEventListener('input', backupLabel);
+$('backup-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  act(e.submitter, async () => { await api('/api/backup/settings', backupForm()); backupListed = false; },
+    'Backup settings saved. The printer setup is backed up every night and before each update.');
+});
+$('backup-test').addEventListener('click', async (e) => {
+  e.target.disabled = true;
+  put($('backup-notice'), [h('div', {class: 'notice', role: 'status'}, 'Testing the export…')]);
+  try {
+    const r = await api('/api/backup/test', backupForm());
+    put($('backup-notice'), [h('div', {class: 'notice ' + (r.ok ? 'ok' : 'error'), role: 'status'}, r.message)]);
+  } catch (err) { put($('backup-notice'), [h('div', {class: 'notice error', role: 'status'}, err.message)]); }
+  e.target.disabled = false;
+});
+$('backup-run').addEventListener('click', (e) => act(e.target, () => api('/api/backup/run', {}), 'Backing up now.'));
+$('backup-clear').addEventListener('click', (e) => {
+  if (!confirm('Stop backing up to this export? The backups already on it stay.')) return;
+  act(e.target, async () => { await api('/api/backup/clear', {}); backupFilled = false; }, 'Backups to the export are off.');
+});
 
 // First: are we signed in, and must the generated password be replaced?
 (async () => {
