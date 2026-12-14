@@ -203,7 +203,7 @@ def backup_now(reason="", settings=None):
         archive = os.path.join(work, ARCHIVE)
         files = make_archive(archive)
         folder = nfs.backup_folder_name(PREFIX)
-        message = nfs.save_backup(t, folder, [(archive, ARCHIVE)], prefixes=[PREFIX])
+        message = nfs.save_backup(t, folder, [(archive, ARCHIVE)], prefixes=[PREFIX], app="The print server")
     except nfs.NfsError as e:
         raise BackupError(str(e))
     except OSError as e:

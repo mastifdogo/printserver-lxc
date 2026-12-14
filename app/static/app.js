@@ -66,22 +66,45 @@ function showChoose(forced) {
 }
 
 // --- pages (one HTML file; the address's #fragment picks the page) -----------
-const PAGES = ['printers', 'scanners', 'raven', 'usb', 'services', 'tailscale', 'settings', 'updates'];
-function showPage() {
+// Each page's name in the window's title bar, as the sidebar says it; every Settings tab is "Settings".
+const PAGES = {printers: 'Printers', scanners: 'Scanners', raven: 'Raven Compact', usb: 'USB devices', services: 'Services',
+  tailscale: 'Tailscale', 'settings/account': 'Settings', 'settings/appearance': 'Settings', 'settings/backups': 'Settings',
+  'settings/updates': 'Settings'};
+// Older addresses: #settings opens its first tab, #updates the Updates tab.
+const ALIASES = {settings: 'settings/account', updates: 'settings/updates'};
+function currentPage() {
   let page = location.hash.slice(1);
-  if (!PAGES.includes(page)) page = 'printers';
+  page = ALIASES[page] || page;
+  return page in PAGES ? page : 'printers';
+}
+function showPage() {
+  const page = currentPage();
   for (const sec of document.querySelectorAll('section[data-page]')) sec.hidden = sec.dataset.page !== page;
-  for (const a of document.querySelectorAll('.sidebar a[href^="#"]:not(.brand)')) {
+  const settings = page.startsWith('settings/');
+  $('settings-tabs').hidden = !settings;
+  for (const a of $('settings-tabs').querySelectorAll('a')) {
     if (a.getAttribute('href') === '#' + page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
+  // The sidebar marks Settings on every tab but Updates, where Updates is.
+  const mark = page === 'settings/updates' ? 'updates' : settings ? 'settings' : page;
+  for (const a of document.querySelectorAll('.sidebar a[href^="#"]:not(.brand)')) {
+    if (a.dataset.page === mark) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  }
+  $('win-title').textContent = PAGES[page];
   const shell = $('app');
   shell.classList.remove('menu-open');
   shell.querySelector('.menu-toggle').setAttribute('aria-expanded', 'false');
-  const title = document.querySelector('section[data-page="' + page + '"] h1');
-  document.title = (title ? title.textContent + ' · ' : '') + (current ? current.hostname : 'Print server');
+  document.title = PAGES[page] + ' · ' + (current ? current.hostname : 'Print server');
   say('error', '');
 }
-addEventListener('hashchange', showPage);
+// Opening a page (even the one the closed window showed) brings the window back, at the top.
+function openPage() {
+  $('window').hidden = false;
+  showPage();
+  $('win-body').scrollTop = 0;
+}
+addEventListener('hashchange', openPage);
+for (const a of document.querySelectorAll('.sidebar a[href^="#"]')) a.addEventListener('click', () => { $('window').hidden = false; });
 
 let current = null;
 

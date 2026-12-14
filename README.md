@@ -108,6 +108,9 @@ into the Proxmox host into a network one:
 
 ## The admin page
 
+Each section opens in one window beside the sidebar, its name in the
+window's title bar. Settings is a row of tabs:
+
 | Section | What it does |
 |---|---|
 | Printers | Add, remove, pause, share or stop sharing, set the default, print a test page, cancel waiting jobs. |
@@ -116,8 +119,10 @@ into the Proxmox host into a network one:
 | USB devices | What the host passes in, and whether the container may use each device. "Rescan devices" after plugging something in. |
 | Services | State, last log lines and a restart button for each. |
 | Tailscale | Whether the server is on your tailnet, and its address there. |
-| Settings | Changes the password of this page and of CUPS's own pages (user `admin`, port 631), which still work for anything this page doesn't cover; backups to an NFS export ([Backups](#backups)); light or dark look (also the sidebar's Theme button). |
-| Updates | The installed version, the newest release, "Check now" and automatic updates. |
+| Settings → Account | Changes the password of this page and of CUPS's own pages (user `admin`, port 631), which still work for anything this page doesn't cover. |
+| Settings → Appearance | Light or dark look (also the sidebar's Theme button). |
+| Settings → Backups | Backups to an NFS export ([Backups](#backups)). |
+| Settings → Updates | The installed version, the newest release, "Check now" and automatic updates (the sidebar's Updates link opens it). |
 
 Lost the password: `pct exec <ctid> -- printserver-admin reset-password`
 prints a new one; signing in with it asks you to choose your own again.
@@ -187,7 +192,7 @@ notes have the one command that adds them.
 
 ## Backups
 
-**Settings → Backups to an NFS export** on the admin page backs up the
+**Settings → Backups** on the admin page backs up the
 printer setup to a folder on your NAS every night (around 02:00) and before
 each update, as Ledger does. Fill in the NAS's address, the export path (e.g.
 `/mnt/tank/backups`), a folder inside it, and the user and group ids the

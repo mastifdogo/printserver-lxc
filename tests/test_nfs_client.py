@@ -156,6 +156,25 @@ class Protocol(FakeServer):
         with self.assertRaisesRegex(nfs.NfsError, "not a usable file name"):
             nfs.save_backup(t, folder, [(str(work / "doc.pdf"), "../x")])
 
+    def test_permission_denied_says_who_owns_the_folder(self):
+        exp, work, srv, t = self.make()
+        nightly = exp / "dms" / "nightly"
+        nightly.mkdir(parents=True)
+        os.chmod(nightly, 0o755)
+        srv.read_only.add(str(nightly))
+        if os.geteuid() == 0:
+            os.chown(nightly, 1234, 1234)
+        st = os.stat(nightly)
+        ok, message, _ = nfs.test_target(t, app="DMS")
+        self.assertFalse(ok)
+        self.assertIn("permission denied", message)
+        self.assertIn(f"/mnt/tank/backups/dms/nightly belongs to {st.st_uid}:{st.st_gid} (mode 755)", message)
+        self.assertIn("DMS writes as uid 3000, gid 3001", message)
+        self.assertIn(f"Mapall User and Mapall Group to {st.st_uid} and {st.st_gid}", message)
+        (work / "a").write_bytes(b"a")
+        with self.assertRaisesRegex(nfs.NfsError, r"creating \.dms-.*permission denied.*Mapall"):
+            nfs.save_backup(t, nfs.backup_folder_name("dms"), [(str(work / "a"), "a")], app="DMS")
+
     def test_a_server_without_nfs_42(self):
         _, _, _, t = self.make(minor=1)
         ok, message, _ = nfs.test_target(t)
