@@ -48,8 +48,10 @@ SHARE = os.environ.get("PRINTSERVER_SHARE", "/usr/local/share/printserver")
 CACHE = os.environ.get("PRINTSERVER_UPDATE_CACHE", "/var/cache/printserver-update")
 ROOT = os.environ.get("PRINTSERVER_ROOT", "/")  # where the programs are; tests point it elsewhere
 DOWNLOADS = os.environ.get("PRINTSERVER_GITHUB_DOWNLOADS", "https://github.com")
-# The admin page's health URL: https, or plain http on a server without a certificate.
-HEALTH_URLS = os.environ.get("PRINTSERVER_HEALTH_URL", "https://127.0.0.1/health http://127.0.0.1/health").split()
+# The admin page's health URL: on 127.0.0.1:8080 behind Caddy; or, on a server from
+# before Caddy, its own https, or plain http without a certificate.
+HEALTH_URLS = os.environ.get("PRINTSERVER_HEALTH_URL",
+                             "http://127.0.0.1:8080/health https://127.0.0.1/health http://127.0.0.1/health").split()
 DEFAULT_REPO = "mastifdogo/printserver-lxc"
 MAX_BYTES = 50 * 1024 * 1024
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$")

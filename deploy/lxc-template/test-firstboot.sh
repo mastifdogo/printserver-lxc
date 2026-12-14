@@ -62,33 +62,56 @@ if [ "$drivers" = --drivers ]; then
 fi
 rm -f "$rootfs/var/lib/printserver/update-config/run-now"
 
-# The admin page, over HTTPS with the certificate first boot made.
-chroot "$rootfs" env PRINTSERVER_HTTPS_PORT=8443 PRINTSERVER_HTTP_PORT=8480 /usr/local/sbin/printserver-admin serve &
+# HTTPS as a container has it: first boot made this container's certificate
+# authority and Caddy's configuration (and none of it was in the image).
+chroot "$rootfs" sh -euc '
+	[ -s /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt ]
+	[ "$(stat -c %U /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.key)" = caddy ]
+	grep -q "^PRINTSERVER_ADDR=127.0.0.1:8080$" /etc/printserver/printserver.env
+	grep -q "^TLS_NAMES=." /etc/printserver/printserver.env
+	cmp /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt /etc/caddy/printserver/root.crt
+	grep -q "$(printserver-tls fingerprint)" /etc/motd
+	grep -q "http://\\\\4/ca.crt" /etc/issue
+'
+name=$(chroot "$rootfs" printserver-tls names | head -n1)
+# The admin page behind Caddy, as the units start them (Caddy as root here: an
+# unpacked image has no systemd to give the caddy user its port capability).
+chroot "$rootfs" env PRINTSERVER_ADDR=127.0.0.1:8080 /usr/local/sbin/printserver-admin serve &
 admin_pid=$!
-for _ in $(seq 1 20); do curl -ksf -o /dev/null https://localhost:8443/health && break; sleep 1; done
+chroot "$rootfs" env HOME=/var/lib/caddy caddy run --config /etc/caddy/printserver/Caddyfile >/dev/null 2>&1 &
+caddy_pid=$!
+trap 'kill "$caddy_pid" 2>/dev/null || true; cleanup' EXIT
+cp "$rootfs/etc/caddy/printserver/root.crt" "$rootfs/tmp/root.crt"
+base=https://$name
+curl() { command curl --noproxy '*' --resolve "$name:443:127.0.0.1" --resolve "$name:80:127.0.0.1" --cacert "$rootfs/tmp/root.crt" "$@"; }
+for _ in $(seq 1 30); do curl -sf -o /dev/null "$base/health" && break; sleep 1; done
+# Port 80: the root certificate, and a redirect for everything else.
+[ "$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" "http://$name/x")" = "308 $base/x" ]
+curl -sf "http://$name/ca.crt" | cmp - "$rootfs/tmp/root.crt"
+curl -sfI "$base/" | grep -qi '^strict-transport-security: max-age='
 jar=$(mktemp)
 pw=$(cat "$rootfs/root/printserver-admin-password")
-code() { curl -ks -o /dev/null -w "%{http_code}" "$@"; }
-post() { curl -ks -b "$jar" -c "$jar" -H "Content-Type: application/json" "$@"; }
-curl -ksf https://localhost:8443/health | grep -q "\"version\": \"$version\""
-curl -ksf https://localhost:8443/ | grep -q "<title>Print server</title>"
-for f in app.js app.css theme.js shell.js printserver.css; do curl -ksf -o /dev/null "https://localhost:8443/$f"; done
-[ "$(code https://localhost:8443/api/state)" = 401 ]
-[ "$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" http://localhost:8480/)" = "301 https://localhost:8443/" ]
-[ "$(post -o /dev/null -w "%{http_code}" -d '{"password":"wrong"}' https://localhost:8443/api/login)" = 401 ]
+code() { curl -s -o /dev/null -w "%{http_code}" "$@"; }
+post() { curl -s -b "$jar" -c "$jar" -H "Content-Type: application/json" "$@"; }
+curl -sf $base/health | grep -q "\"version\": \"$version\""
+curl -sf $base/ | grep -q "<title>Print server</title>"
+for f in app.js app.css theme.js shell.js printserver.css; do curl -sf -o /dev/null "$base/$f"; done
+[ "$(code $base/api/state)" = 401 ]
+[ "$(post -o /dev/null -w "%{http_code}" -d '{"password":"wrong"}' $base/api/login)" = 401 ]
 # The generated password signs in, but the page does nothing until it is replaced.
-post -f -d "{\"password\":\"$pw\"}" https://localhost:8443/api/login | grep -q '"must_change": true'
-[ "$(code -b "$jar" https://localhost:8443/api/state)" = 403 ]
+post -f -d "{\"password\":\"$pw\"}" $base/api/login | grep -q '"must_change": true'
+grep -q "ps_session" "$jar" && grep "ps_session" "$jar" | awk '{ exit !($4 == "TRUE") }'   # a Secure cookie, over Caddy's https
+[ "$(code -b "$jar" $base/api/state)" = 403 ]
 # 4 characters are enough, for CUPS's login (chpasswd) too: the page answers 400 if that failed.
-post -f -d "{\"current\":\"$pw\",\"new\":\"abcd\"}" https://localhost:8443/api/password >/dev/null
+post -f -d "{\"current\":\"$pw\",\"new\":\"abcd\"}" $base/api/password >/dev/null
 [ ! -e "$rootfs/etc/printserver/must-change-password" ]
 [ ! -e "$rootfs/root/printserver-admin-password" ]
-curl -ksf -b "$jar" https://localhost:8443/api/state | tee "$rootfs/tmp/state.json" | python3 -m json.tool >/dev/null
+curl -sf -b "$jar" $base/api/state | tee "$rootfs/tmp/state.json" | python3 -m json.tool >/dev/null
 python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s["update"]["installed"]==sys.argv[2] and s["password_file"] is False, s' \
 	"$rootfs/tmp/state.json" "$version"
 # "Check now" only asks: it writes the request file the .path unit watches.
-post -f -d '{}' https://localhost:8443/api/update/run >/dev/null
+post -f -d '{}' $base/api/update/run >/dev/null
 [ -e "$rootfs/var/lib/printserver/update-config/run-now" ]
-post -f -d '{"on": true}' https://localhost:8443/api/update/auto >/dev/null
+post -f -d '{"on": true}' $base/api/update/auto >/dev/null
 [ "$(cat "$rootfs/var/lib/printserver/update-config/auto")" = on ]
 echo "first boot and the admin page work in $tpl"

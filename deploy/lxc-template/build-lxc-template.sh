@@ -30,6 +30,8 @@ PACKAGES=(
 	libsane1 libjpeg62-turbo libpng16-16t64 libavahi-client3 libusb-1.0-0
 	# advertising on the LAN
 	avahi-daemon avahi-utils libnss-mdns
+	# HTTPS for the admin page (printserver-tls); openssl prints the root's fingerprint
+	caddy openssl
 )
 # Only needed to compile AirSane; removed again before the image is packed.
 BUILD_DEPS=(cmake make g++ libsane-dev libjpeg-dev libpng-dev libavahi-client-dev libusb-1.0-0-dev)
@@ -51,6 +53,8 @@ REQUIRE=(
 	etc/systemd/system/printserver-backup.service etc/systemd/system/printserver-backup.timer
 	etc/systemd/system/printserver-backup.path var/lib/printserver/backup-config
 	var/lib/printserver/update-config usr/local/share/printserver/version
+	usr/bin/caddy usr/bin/openssl usr/local/sbin/printserver-tls usr/local/share/printserver/motd.sh
+	etc/systemd/system/caddy.service.d/printserver.conf
 )
 # Run once inside the finished image, before it is packed: the admin page's and
 # the updater's code load with the image's Python, and SANE answers.
@@ -206,7 +210,7 @@ if [ -e "$stage/deploy/raven/prebuilt/version" ]; then
 		{ echo "the Raven Compact backend is not in place" >&2; exit 1; }
 	in_root dpkg-divert --list | grep -q libsane-avision || { echo "the avision backend is not diverted" >&2; exit 1; }
 fi
-for u in printserver-firstboot.service printserver-admin.service printserver-update.timer printserver-update.path printserver-backup.timer printserver-backup.path ipp-usb-standalone.service; do
+for u in printserver-firstboot.service printserver-admin.service caddy.service printserver-update.timer printserver-update.path printserver-backup.timer printserver-backup.path ipp-usb-standalone.service; do
 	in_root systemctl is-enabled "\$u" >/dev/null || { echo "\$u is not enabled in the image" >&2; exit 1; }
 done
 
@@ -222,6 +226,18 @@ MOTD
 
 # What a person finds missing only on their own server: check it now.
 for f in ${REQUIRE[*]}; do need "\$f"; done
+# HTTPS: Caddy may open 80 and 443 as its own user, and no certificate
+# authority is in the image. Running caddy, even "caddy validate", creates
+# one: nothing in the build may do that (first boot does, in each container).
+[ "\$(in_root id -un caddy)" = caddy ] || { echo "the image has no caddy user" >&2; exit 1; }
+in_root sh -c 'grep -q "^AmbientCapabilities=.*CAP_NET_BIND_SERVICE" /usr/lib/systemd/system/caddy.service /lib/systemd/system/caddy.service 2>/dev/null' ||
+	{ echo "caddy.service does not grant CAP_NET_BIND_SERVICE" >&2; exit 1; }
+for d in var/lib/caddy/.local var/lib/caddy/.config root/.local/share/caddy root/.config/caddy; do
+	[ ! -e "\$root/\$d" ] || { echo "the image contains Caddy data (/\$d): a certificate authority must never be built in" >&2; exit 1; }
+done
+if find "\$root/var/lib/caddy" "\$root/root" "\$root/etc/caddy" \\( -name '*.key' -o -name 'root.crt' -o -name 'intermediate.crt' \\) 2>/dev/null | grep -q .; then
+	echo "the image contains certificate or key files under /var/lib/caddy, /root or /etc/caddy" >&2; exit 1
+fi
 in_root sh -c '$SMOKE_TEST' >/dev/null || { echo "the smoke test failed inside the image" >&2; exit 1; }
 
 # Nothing that must be unique per container, and no caches.

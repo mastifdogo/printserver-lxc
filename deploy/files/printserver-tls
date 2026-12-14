@@ -1,0 +1,296 @@
+#!/bin/sh
+# Names are lists split on spaces on purpose (none can contain one):
+# shellcheck disable=SC2046,SC2086
+# HTTPS for the container, the way DMS does it. Installed as
+# /usr/local/sbin/printserver-tls. Caddy (Debian's package) listens on 80 and 443
+# and passes requests to the app on 127.0.0.1. Its certificates come from
+# Caddy's own certificate authority, created in each container the first time
+# this runs there (first boot, or the installer on an existing install),
+# never in the image.
+#
+#   printserver-tls setup             names if none yet, Caddyfile, CA; app on 127.0.0.1;
+#                               safe to run again (first boot, the installer)
+#   printserver-tls sync              before Caddy starts: add an address the container
+#                               has now and the certificate does not cover yet
+#   printserver-tls names             the names the certificate covers
+#   printserver-tls add-name NAME     add a hostname or IPv4 address
+#   printserver-tls remove-name NAME  remove one (never the last)
+#   printserver-tls fingerprint       SHA-256 of the root, as openssl prints it
+#   printserver-tls url               https://<first name>/
+#
+# Everything it needs is in the env file: TLS_NAMES (comma-separated), the
+# app's listen address (APP_ADDR_KEY, "host:port"; moved to 127.0.0.1 here)
+# and, if set, TLS_MAX_BODY_MB. The Caddyfile is /etc/caddy/printserver/Caddyfile; never edit it,
+# it is rewritten on every change. Runs as root.
+set -eu
+
+APP=${TLS_APP:-printserver}
+ENV_FILE=${TLS_ENV_FILE:-/etc/$APP/$APP.env}
+# The env variable that holds the app's listen address, and its port.
+APP_ADDR_KEY=${TLS_APP_ADDR_KEY:-PRINTSERVER_ADDR}
+APP_PORT=${TLS_APP_PORT:-8080}
+# For an app that keeps its host and port apart (HOST=..., PORT=8787): the
+# variable holding the host, set to 127.0.0.1; APP_ADDR_KEY is then PORT.
+APP_HOST_KEY=${TLS_APP_HOST_KEY:-}
+CADDY_DIR=${TLS_CADDY_DIR:-/etc/caddy/$APP}
+CADDYFILE=$CADDY_DIR/Caddyfile
+ROOT_COPY=$CADDY_DIR/root.crt
+CADDY_HOME=/var/lib/caddy
+PKI=$CADDY_HOME/.local/share/caddy/pki/authorities/local
+MAX_NAMES=30
+# 30 days; no includeSubDomains, no preload. A rebuilt container has a new
+# root, and browsers refuse (not just warn) for this long until it is trusted.
+HSTS="max-age=2592000"
+
+die() { echo "$APP-tls: $*" >&2; exit 1; }
+env_get() { sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | tail -n1 | tr -d '"'"'"; }
+
+# Set KEY=value in the env file, keeping every other line, its owner and mode.
+env_set() {
+	tmp=$(mktemp "$ENV_FILE.XXXXXX")
+	if grep -q "^$1=" "$ENV_FILE" 2>/dev/null; then
+		awk -v k="$1" -v v="$2" 'index($0, k "=") == 1 { if (!done) print k "=" v; done = 1; next } { print }' "$ENV_FILE" >"$tmp"
+	else
+		{ cat "$ENV_FILE" 2>/dev/null || true; printf '%s=%s\n' "$1" "$2"; } >"$tmp"
+	fi
+	if [ -e "$ENV_FILE" ]; then
+		chown --reference="$ENV_FILE" "$tmp"
+		chmod --reference="$ENV_FILE" "$tmp"
+	else
+		chmod 0640 "$tmp"
+	fi
+	mv "$tmp" "$ENV_FILE"
+}
+
+is_ipv4() {
+	echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+	for octet in $(echo "$1" | tr '.' ' '); do [ "$octet" -le 255 ] || return 1; done
+}
+
+# A hostname or IPv4 address as it goes in the certificate, or an error.
+normalise() {
+	n=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | sed 's/\.$//')
+	if is_ipv4 "$n"; then
+		# 010.1.1.1 -> 10.1.1.1
+		echo "$n" | awk -F. '{ printf "%d.%d.%d.%d\n", $1, $2, $3, $4 }'
+		return
+	fi
+	case $n in *:*) die "'$1': IPv6 addresses are not supported as names; use a hostname" ;; esac
+	echo "$n" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$' && [ ${#n} -le 253 ] ||
+		die "'$1' is not a hostname or an IP address (no http://, no port, no wildcard)"
+	echo "$n"
+}
+
+# No duplicates; hostnames first, so the first name is the one a client that
+# sends no name (one connecting by IP) is answered as.
+ordered() {
+	list=""
+	for n in "$@"; do
+		n=$(normalise "$n")
+		case " $list " in *" $n "*) ;; *) list="$list $n" ;; esac
+	done
+	hosts="" ips=""
+	for n in $list; do if is_ipv4 "$n"; then ips="$ips $n"; else hosts="$hosts $n"; fi; done
+	echo $hosts $ips
+}
+
+names() { env_get TLS_NAMES | tr ',' ' '; }
+
+current_ips() {
+	if command -v ip >/dev/null 2>&1; then
+		ip -4 -o addr show scope global | awk '{ sub(/\/.*/, "", $4); print $4 }'
+	else
+		hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9.]+$' | grep -v '^127\.' || true
+	fi
+}
+
+# What a new container is reached by: its hostname, <hostname>.lan, its addresses.
+detect_names() {
+	host=$(hostname 2>/dev/null | cut -d. -f1 | tr 'A-Z' 'a-z')
+	found=""
+	for c in "$host" "$host.lan"; do
+		(normalise "$c" >/dev/null 2>&1) && found="$found $c"
+	done
+	case $found in "" | " localhost localhost.lan") found="$APP $APP.lan" ;; esac
+	ordered $found $(current_ips)
+}
+
+# The app's port: from its listen address in the env file ("127.0.0.1:8080",
+# ":8080" or just "8080"), else the default.
+app_port() {
+	port=$(env_get "$APP_ADDR_KEY" | sed 's/.*://')
+	case $port in '' | *[!0-9]*) echo "$APP_PORT" ;; *) echo "$port" ;; esac
+}
+
+caddyfile() {
+	max_mb=$(env_get TLS_MAX_BODY_MB)
+	first_host=""
+	for n in "$@"; do is_ipv4 "$n" || { first_host=$n; break; }; done
+	cat <<CADDY
+# Written by $APP-tls from TLS_NAMES in $ENV_FILE. Do not edit: it is
+# rewritten whenever the names change ($APP-tls add-name / remove-name).
+{
+	# Certificates from Caddy's own authority, created in this container.
+	local_certs
+	# Caddy runs as the caddy user and must not touch the system trust store.
+	skip_install_trust
+	# Port 80 is spelled out below instead.
+	auto_https disable_redirects
+$(if [ -n "$first_host" ]; then printf '\tdefault_sni %s' "$first_host"; else echo @@; fi)
+}
+
+# Plain HTTP: only the root certificate, so a new device can fetch it before
+# it trusts anything. Everything else is sent to HTTPS.
+http:// {
+	@ca {
+		method GET HEAD
+		path /ca.crt
+	}
+	handle @ca {
+		root * $CADDY_DIR
+		rewrite * /root.crt
+		header Content-Type application/x-x509-ca-cert
+		header Content-Disposition "attachment; filename=\\"$APP-root.crt\\""
+		file_server
+	}
+	handle {
+		redir https://{host}{uri} 308
+	}
+}
+
+$(echo "$@" | sed 's/ /, /g') {
+	tls internal
+	header Strict-Transport-Security "$HSTS"
+	@ca {
+		method GET HEAD
+		path /ca.crt
+	}
+	handle @ca {
+		root * $CADDY_DIR
+		rewrite * /root.crt
+		header Content-Type application/x-x509-ca-cert
+		header Content-Disposition "attachment; filename=\\"$APP-root.crt\\""
+		file_server
+	}
+	handle {
+$(if [ -n "$max_mb" ]; then printf '\t\trequest_body {\n\t\t\tmax_size %sMB\n\t\t}' "$max_mb"; else echo @@; fi)
+		# Caddy replaces any X-Forwarded-For a client sends with the client's
+		# own address; the app trusts that header only from 127.0.0.1.
+		reverse_proxy 127.0.0.1:$(app_port) {
+			transport http {
+				read_timeout 600s
+				write_timeout 600s
+				response_header_timeout 600s
+			}
+		}
+	}
+}
+CADDY
+}
+
+# caddy as the caddy user with its own home: the CA lives there. Run as root
+# it would make a second CA under /root.
+as_caddy() {
+	runuser -u caddy -- env HOME=$CADDY_HOME PATH=/usr/sbin:/usr/bin:/sbin:/bin caddy "$@"
+}
+
+need_root() {
+	[ "$(id -u)" -eq 0 ] || die "run this as root"
+	command -v caddy >/dev/null 2>&1 || die "Caddy is not installed (apt install caddy), then: $APP-tls setup"
+}
+
+# Make "$@" the names Caddy serves. Caddy checks the file first (which also
+# creates the CA the first time); if it refuses, nothing changes.
+write() {
+	reload=$1; shift
+	set -- $(ordered "$@")
+	[ $# -gt 0 ] || die "at least one name is needed"
+	[ $# -le $MAX_NAMES ] || die "at most $MAX_NAMES names"
+	install -d -m 0755 "$CADDY_DIR"
+	new=$CADDYFILE.new
+	caddyfile "$@" | grep -v '^@@$' >"$new"
+	chmod 0644 "$new"
+	if ! out=$(as_caddy validate --config "$new" --adapter caddyfile 2>&1); then
+		rm -f "$new"
+		die "Caddy refused the new configuration; nothing was changed. $(echo "$out" | tail -n1)"
+	fi
+	changed=yes
+	cmp -s "$new" "$CADDYFILE" 2>/dev/null && changed=no
+	mv "$new" "$CADDYFILE"
+	copy_root
+	joined=$(echo "$@" | tr ' ' ',')
+	[ "$(env_get TLS_NAMES)" = "$joined" ] || env_set TLS_NAMES "$joined"
+	if [ "$reload" = yes ] && [ "$changed" = yes ] && [ -d /run/systemd/system ] &&
+		systemctl is-active --quiet caddy 2>/dev/null; then
+		systemctl reload caddy || die "the configuration was written, but Caddy did not reload: journalctl -u caddy"
+	fi
+}
+
+# The public root, where Caddy serves it as /ca.crt and the app can read it.
+# Only the certificate: the key never leaves $PKI.
+copy_root() {
+	[ -s "$PKI/root.crt" ] || die "Caddy's root certificate is missing ($PKI/root.crt)"
+	if ! cmp -s "$PKI/root.crt" "$ROOT_COPY" 2>/dev/null; then
+		install -m 0644 "$PKI/root.crt" "$ROOT_COPY.new"
+		mv "$ROOT_COPY.new" "$ROOT_COPY"
+	fi
+}
+
+fingerprint() {
+	[ -s "$ROOT_COPY" ] || return 1
+	openssl x509 -in "$ROOT_COPY" -noout -fingerprint -sha256 | sed 's/^.*=//'
+}
+
+case ${1:-} in
+setup)
+	need_root
+	current=$(names)
+	[ -n "$current" ] || current=$(detect_names)
+	write yes $current
+	# The app answers only Caddy from now on.
+	if [ -n "$APP_HOST_KEY" ]; then
+		[ "$(env_get "$APP_HOST_KEY")" = 127.0.0.1 ] || env_set "$APP_HOST_KEY" 127.0.0.1
+	else
+		addr=$(env_get "$APP_ADDR_KEY")
+		case $addr in 127.0.0.1:*) ;; *) env_set "$APP_ADDR_KEY" "127.0.0.1:$(app_port)" ;; esac
+	fi
+	echo "names: $(names)"
+	echo "root SHA-256 $(fingerprint)"
+	;;
+sync)
+	need_root
+	current=$(names)
+	[ -n "$current" ] || current=$(detect_names)
+	write no $current $(current_ips)
+	;;
+names)
+	names | tr ' ' '\n' | sed '/^$/d'
+	;;
+add-name)
+	need_root
+	new=$(normalise "${2:?usage: $APP-tls add-name NAME}")
+	case " $(names) " in *" $new "*) echo "$new is already covered"; exit 0 ;; esac
+	write yes $(names) "$new"
+	echo "The certificate now covers: $(names)"
+	;;
+remove-name)
+	need_root
+	old=$(normalise "${2:?usage: $APP-tls remove-name NAME}")
+	case " $(names) " in *" $old "*) ;; *) die "$old is not in the list" ;; esac
+	rest=$(names | tr ' ' '\n' | grep -vx "$old" | tr '\n' ' ')
+	[ -n "$(echo $rest)" ] || die "$old is the last name; add another one first"
+	write yes $rest
+	echo "The certificate now covers: $(names)"
+	;;
+fingerprint)
+	fingerprint || die "no root certificate yet: run $APP-tls setup"
+	;;
+url)
+	first=$(names | awk '{ print $1 }')
+	echo "https://${first:-<address>}/"
+	;;
+*)
+	sed -n '11,19p' "$0" | sed 's/^# \{0,1\}//'
+	exit 2
+	;;
+esac

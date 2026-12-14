@@ -22,6 +22,16 @@ if ! command -v python3 >/dev/null 2>&1; then
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3 >/dev/null
 fi
 command -v python3 >/dev/null 2>&1 || { echo "install.sh: python3 could not be installed" >&2; exit 1; }
+# HTTPS for the admin page goes through Caddy (printserver-tls). On a server
+# from before it, Caddy is added here, before anything else changes, so that
+# if apt fails the running version stays as it is. Never while the template is
+# built (no systemd there): its package list has Caddy already.
+if [ -d /run/systemd/system ] && ! command -v caddy >/dev/null 2>&1; then
+	log "installing Caddy (HTTPS for the admin page)"
+	apt-get update -q >/dev/null || { echo "install.sh: apt-get update failed; nothing was changed" >&2; exit 1; }
+	DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends caddy openssl >/dev/null ||
+		{ echo "install.sh: could not install Caddy; nothing was changed" >&2; exit 1; }
+fi
 
 install -d "$share" /var/lib/printserver
 install -d -m 0755 /etc/printserver
@@ -43,8 +53,6 @@ if [ -n "$repo" ]; then
 	echo "$repo" >/etc/printserver/update-repo
 	chmod 0644 /etc/printserver/update-repo
 fi
-first_install=1
-[ -f /etc/systemd/system/printserver-admin.service ] && first_install=0
 
 # Programs.
 rm -rf "$lib.new"
@@ -64,6 +72,11 @@ for prog in admin update backup; do
 done
 install -m 0755 "$dep/files/printserver-status" /usr/local/bin/printserver-status
 install -m 0755 "$dep/lxc-template/printserver-firstboot.sh" /usr/local/sbin/printserver-firstboot
+install -m 0755 "$dep/files/printserver-tls" /usr/local/sbin/printserver-tls
+install -m 0755 "$dep/files/printserver-motd" "$share/motd.sh"
+# Caddy in front of the admin page: Debian's unit, pointed at our Caddyfile.
+install -d /etc/systemd/system/caddy.service.d /etc/caddy/printserver
+install -m 0644 "$dep/files/caddy-printserver.conf" /etc/systemd/system/caddy.service.d/printserver.conf
 
 # Units.
 # Older releases had a separate unit that only looked for updates; printserver-update.timer does that now.
@@ -156,13 +169,44 @@ fi
 [ -f "$src/VERSION" ] && install -m 0644 "$src/VERSION" "$share/version"
 
 systemctl enable printserver-firstboot.service printserver-admin.service printserver-update.timer \
-	printserver-update.path printserver-backup.timer printserver-backup.path ipp-usb-standalone.service >/dev/null 2>&1 || true
+	printserver-update.path printserver-backup.timer printserver-backup.path ipp-usb-standalone.service \
+	caddy.service >/dev/null 2>&1 || true
+
+# HTTPS through Caddy, on a running system (never in the template: first boot
+# does it there, so that every container has its own certificate authority).
+# On a server from before it: creates the authority, writes the names and
+# PRINTSERVER_ADDR=127.0.0.1:8080, and swaps the page's own HTTPS for Caddy's.
+# On one that has it already it changes nothing.
+tls_new=no
+if [ -d /run/systemd/system ] && command -v caddy >/dev/null 2>&1; then
+	[ -s /etc/caddy/printserver/Caddyfile ] || tls_new=yes
+	if out=$(/usr/local/sbin/printserver-tls setup 2>&1); then
+		echo "$out" | sed 's/^/printserver install: /'
+	else
+		# The page keeps serving HTTPS itself (PRINTSERVER_ADDR is only set on success).
+		log "WARNING: HTTPS through Caddy could not be set up: $out"
+		log "fix it, then run: printserver-tls setup && systemctl restart printserver-admin caddy"
+		tls_new=failed
+	fi
+fi
 
 if [ -d /run/systemd/system ]; then
 	systemctl daemon-reload
 	systemctl start printserver-update.timer printserver-update.path printserver-backup.timer printserver-backup.path || true
-	[ "$first_install" = 1 ] && ! grep -q 'Admin page' /etc/motd 2>/dev/null && sed -i 's|^  What the server sees:|  Admin page: https://<address>/        same login\n  What the server sees:|' /etc/motd 2>/dev/null || true
 	systemctl try-restart airsaned.service || true
+	if [ "$tls_new" = yes ]; then
+		# The page held ports 80 and 443 itself until now: let go of them, then Caddy
+		# takes them and the page comes back on 127.0.0.1:8080.
+		systemctl stop printserver-admin.service || true
+		systemctl restart caddy.service || log "WARNING: Caddy did not start: journalctl -u caddy"
+	elif [ "$tls_new" = no ] && ! systemctl is-active --quiet caddy; then
+		systemctl restart caddy.service || log "WARNING: Caddy did not start: journalctl -u caddy"
+	fi
+	if [ "$tls_new" != failed ]; then sh "$share/motd.sh" || true; fi
+	if [ "$tls_new" = yes ]; then
+		log "the admin page is now at $(/usr/local/sbin/printserver-tls url) with this container's own certificate."
+		log "install its root on each device: http://$(/usr/local/sbin/printserver-tls names | head -n1)/ca.crt  SHA-256 $(/usr/local/sbin/printserver-tls fingerprint)"
+	fi
 	# Last. (The updater restarts it as well, and waits for it to answer.)
 	systemctl restart --no-block printserver-admin.service
 fi

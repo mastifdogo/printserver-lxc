@@ -594,6 +594,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 60
     secure = False
+    behind_caddy = False
 
     def log_message(self, fmt, *args):
         pass
@@ -622,9 +623,14 @@ class Handler(BaseHTTPRequestHandler):
                 return v
         return ""
 
+    def is_https(self):
+        """Over HTTPS: served with the certificate here, or by Caddy, which says so in
+        X-Forwarded-Proto (the page then listens on 127.0.0.1 only, so only Caddy can)."""
+        return self.secure or (self.behind_caddy and (self.headers.get("X-Forwarded-Proto") or "").lower() == "https")
+
     def cookie(self, token, max_age):
         return ("Set-Cookie", "ps_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s"
-                % (token, max_age, "; Secure" if self.secure else ""))
+                % (token, max_age, "; Secure" if self.is_https() else ""))
 
     def must_change(self):
         """Until the generated password is replaced, the page does nothing else."""
@@ -850,6 +856,18 @@ def listen(port, handler):
 
 
 def serve():
+    # HTTPS through Caddy (printserver-tls): the page listens on 127.0.0.1 only,
+    # and Caddy answers on ports 80 and 443 with this container's own certificate.
+    addr = os.environ.get("PRINTSERVER_ADDR", "")
+    if addr:
+        host, _, port = addr.rpartition(":")
+        if host not in ("127.0.0.1", "localhost") or not port.isdigit():
+            sys.exit("printserver-admin: PRINTSERVER_ADDR must be 127.0.0.1:<port>, not %r" % addr)
+        Handler.behind_caddy = True
+        print("admin page on http://127.0.0.1:%s, behind Caddy (https)" % port, flush=True)
+        Server(("127.0.0.1", int(port)), Handler).serve_forever()
+        return
+    # Without Caddy (a container from before it, or a test): the page's own TLS.
     https_port = int(os.environ.get("PRINTSERVER_HTTPS_PORT", "443"))
     http_port = int(os.environ.get("PRINTSERVER_HTTP_PORT", "80"))
     use_tls = os.environ.get("PRINTSERVER_NO_TLS") != "1" and os.path.exists(CERT) and os.path.exists(KEY)

@@ -1,0 +1,57 @@
+#!/bin/sh
+# Writes /etc/motd and /etc/issue (above the console's login prompt): where
+# the admin page is, and the fingerprint of this container's root
+# certificate, which every device compares before trusting it. Run by first
+# boot and by the installer; installed as /usr/local/share/printserver/motd.sh.
+set -eu
+
+PW_FILE=/root/printserver-admin-password
+ADMIN_USER="admin"
+
+if [ -s "$PW_FILE" ]; then
+	pw_note="password: in $PW_FILE (you then choose your own)"
+else
+	pw_note="password: the one you chose"
+fi
+
+if [ -s /etc/caddy/printserver/root.crt ] && command -v printserver-tls >/dev/null 2>&1; then
+	web=$(printserver-tls url)
+	first=$(printserver-tls names | head -n1)
+	fingerprint=$(printserver-tls fingerprint)
+	motd_web="  Admin page: $web   printers, scanners, updates
+              $pw_note
+  Root cert:  http://$first/ca.crt   install it once on every device,
+              after comparing its SHA-256 fingerprint with this one:
+              $fingerprint
+  Names:      printserver-tls names | add-name NAME | remove-name NAME"
+	issue_web="  Print server: open https://\\4/ in a web browser
+  Its root certificate: http://\\4/ca.crt   SHA-256:
+  $fingerprint"
+else
+	motd_web="  Admin page: https://<address>/       printers, scanners, updates
+              $pw_note"
+	issue_web="  Print server: open https://\\4/ in a web browser"
+fi
+
+cat >/etc/motd <<MOTD
+
+  Print server                       (addresses: hostname -I)
+$motd_web
+  CUPS pages: https://<address>:631/   user $ADMIN_USER, same password
+  Scanner:    http://<address>:8090/   scan from a browser
+  What the server sees:   printserver-status
+  Tailscale:  tailscale up             (after the host passes in /dev/net/tun)
+  Lost the password:      printserver-admin reset-password
+  Logs:       journalctl -u cups -u airsaned -u ipp-usb-standalone -u caddy
+  Updates:    journalctl -u printserver-update   (or the page's Updates)
+
+MOTD
+
+# agetty replaces \4 with the container's IPv4 address each time it draws it.
+cat >/etc/issue <<ISSUE
+Debian GNU/Linux \\n \\l
+
+$issue_web
+  (the first password: pct exec <ctid> -- cat $PW_FILE on the Proxmox host)
+
+ISSUE

@@ -114,6 +114,12 @@ def main():
     pg = any_match(r"^var/lib/postgresql/\d+/main/PG_VERSION$")
     if pg:
         problems.append("a PostgreSQL cluster is in the image: every container would share its files and passwords. pg_dropcluster it and create one at first boot.")
+    caddy_ca = any_match(r"^(var/lib/caddy/\.(local|config)|root/\.(local/share|config)/caddy)/")
+    caddy_ca += [n for n in any_match(r"^(var/lib/caddy|root|etc/caddy)/.*(\.key|/root\.crt|/intermediate\.crt)$") if n not in caddy_ca]
+    if caddy_ca:
+        problems.append(f"Caddy data or a certificate authority is in the image ({caddy_ca[0]}): every container would share the root's key. Never run caddy during the build; the CA is made at first boot (references/https.md).")
+    if has("usr/bin/caddy") and not any_match(r"^etc/systemd/system/caddy\.service\.d/.+\.conf$"):
+        notes.append("caddy is installed but caddy.service has no drop-in pointing at the app's Caddyfile (assets/caddy.conf).")
     mysql = any_match(r"^var/lib/mysql/(mysql|ibdata1)")
     if mysql:
         problems.append("a MySQL/MariaDB data directory is in the image: create it at first boot instead.")

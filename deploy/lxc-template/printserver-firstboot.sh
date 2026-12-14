@@ -25,10 +25,13 @@ if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
 	ssh-keygen -A
 fi
 
-if [ ! -s /etc/ssl/private/ssl-cert-snakeoil.key ] && command -v make-ssl-cert >/dev/null 2>&1; then
-	log "generating this container's TLS key"
-	make-ssl-cert generate-default-snakeoil --force-overwrite >/dev/null 2>&1 || log "WARNING: make-ssl-cert failed (CUPS makes its own certificate anyway)"
-fi
+# HTTPS for the admin page: the certificate's names (hostname, <hostname>.lan,
+# its addresses), Caddy's configuration and this container's own certificate
+# authority, made here and never in the template. The page moves to
+# 127.0.0.1:8080; Caddy, which starts after this, answers on 80 and 443.
+log "setting up HTTPS"
+printserver-tls setup
+[ -s /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt ] || { log "Caddy did not create its certificate authority"; exit 1; }
 
 # The login for changing things in CUPS (adding a printer, its settings).
 # Printing and scanning themselves need no login.
@@ -48,30 +51,9 @@ if [ ! -s /etc/printserver/admin.hash ]; then
 	/usr/local/sbin/printserver-admin set-password --keep-file --must-change <"$PW_FILE"
 fi
 
-cat >/etc/motd <<MOTD
-
-  Print server                       (addresses: hostname -I)
-  Admin page: https://<address>/       printers, scanners, updates
-              password: in $PW_FILE (you then choose your own)
-  CUPS pages: https://<address>:631/   user $ADMIN_USER, same password
-  Scanner:    http://<address>:8090/   scan from a browser
-  What the server sees:   printserver-status
-  Tailscale:  tailscale up             (after the host passes in /dev/net/tun)
-  Lost the password:      printserver-admin reset-password
-  Logs:       journalctl -u cups -u airsaned -u ipp-usb-standalone
-  Updates:    journalctl -u printserver-update   (or the page's Updates)
-
-MOTD
-
-# Above the console's login prompt, so nobody has to log in to find the page.
-# agetty replaces \4 with the container's IPv4 address each time it draws it.
-cat >/etc/issue <<ISSUE
-Debian GNU/Linux \\n \\l
-
-  Print server: open https://\\4/ in a web browser
-  (the first password: pct exec <ctid> -- cat $PW_FILE on the Proxmox host)
-
-ISSUE
+# Where the admin page is, and the root's fingerprint, in /etc/motd and above
+# the console's login prompt, so nobody has to log in to find the page.
+sh /usr/local/share/$APP/motd.sh
 
 # Install the newest release now: printserver-update.path starts the updater
 # as soon as the file appears; it waits for the network, and the admin page's

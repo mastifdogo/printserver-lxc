@@ -1,11 +1,13 @@
 # /etc/systemd/system/printserver-admin.service
 [Unit]
-Description=Print server admin page (https, port 443)
+Description=Print server admin page (on 127.0.0.1:8080, behind Caddy's https)
 Requires=printserver-firstboot.service
 After=printserver-firstboot.service network.target cups.service
 
 [Service]
 Type=simple
+# PRINTSERVER_ADDR=127.0.0.1:8080 and the certificate's names (printserver-tls).
+EnvironmentFile=-/etc/printserver/printserver.env
 ExecStart=/usr/local/sbin/printserver-admin serve
 Restart=on-failure
 RestartSec=5

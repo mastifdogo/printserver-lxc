@@ -3,7 +3,7 @@
 Description=Print server first-boot setup (host keys, admin login)
 ConditionPathExists=!/var/lib/printserver/provisioned
 After=local-fs.target
-Before=cups.service cups.socket cups.path ssh.service
+Before=cups.service cups.socket cups.path ssh.service caddy.service printserver-admin.service
 
 [Service]
 Type=oneshot

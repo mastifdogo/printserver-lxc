@@ -3,7 +3,7 @@
 # make release VERSION=v1.2.3   dist/printserver-v1.2.3.tar.gz, what the template and updates install from
 VERSION ?= dev
 NAME := printserver-$(VERSION)
-SCRIPTS := deploy/install.sh deploy/lxc-template/printserver-firstboot.sh deploy/files/printserver-status deploy/host/pve-printserver-setup.sh
+SCRIPTS := deploy/install.sh deploy/lxc-template/printserver-firstboot.sh deploy/files/printserver-status deploy/files/printserver-tls deploy/files/printserver-motd deploy/host/pve-printserver-setup.sh
 BASH_SCRIPTS := deploy/lxc-template/build-lxc-template.sh deploy/lxc-template/test-firstboot.sh deploy/lxc-template/ci-install-build-tools.sh
 
 .PHONY: test lint release

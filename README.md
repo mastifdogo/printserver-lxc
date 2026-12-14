@@ -74,8 +74,9 @@ into the Proxmox host into a network one:
    It lists the USB devices, the printers CUPS can add, and the scanners.
 
 5. **Open the admin page**: `https://<container address>/` (the
-   container's console shows the address above its login prompt; the
-   browser warns about the certificate the container made for itself). The
+   container's console shows the address above its login prompt). Install
+   the container's root certificate on your device first, or the browser
+   warns: see [HTTPS](#https). The
    first password was generated for this container:
 
    ```sh
@@ -126,6 +127,56 @@ window's title bar. Settings is a row of tabs:
 
 Lost the password: `pct exec <ctid> -- printserver-admin reset-password`
 prints a new one; signing in with it asks you to choose your own again.
+
+## HTTPS
+
+The admin page is reached over HTTPS the same way as DMS, Ledger and
+Devotion. Caddy listens on ports 80 and 443 and passes requests to the page,
+which listens on `127.0.0.1:8080` only. Its certificate is signed by a
+certificate authority (CA) that Caddy creates **in your container, at its
+first start** (or, in a container from before this, when the update that
+brings it is installed). No two containers share one and the template has
+none. CUPS's own pages on port 631 and the scanner page on 8090 are not
+behind Caddy and keep working as before.
+
+Each device trusts this CA's root once:
+
+1. **Read the fingerprint on the console.** It is above the login prompt and
+   in the login message; `printserver-tls fingerprint` prints it
+   (`pct exec <ctid> -- printserver-tls fingerprint` from the Proxmox host).
+2. **Download the root** over plain http, on purpose:
+   `http://<container address>/ca.crt`. It is the only thing port 80 serves;
+   everything else is redirected to https.
+3. **Compare its SHA-256 with the console's, then install it** as a trusted
+   root: Windows (`certutil -hashfile printserver-root.crt SHA256`, then
+   Install Certificate → Local Machine → Trusted Root Certification
+   Authorities), macOS (`sudo security add-trusted-cert -d -r trustRoot -k
+   /Library/Keychains/System.keychain printserver-root.crt`), Debian/Ubuntu
+   (copy to `/usr/local/share/ca-certificates/` and run
+   `update-ca-certificates`), iPhone (install the profile, then turn on full
+   trust under Settings → General → About → Certificate Trust Settings),
+   Android (Settings → Security → Install a certificate → CA certificate).
+   Firefox has its own list (Settings → Certificates → Authorities → Import).
+   DMS's `docs/https.md` has each step in more detail.
+
+This root can sign a certificate for any name: keep the container to
+yourself, and remove the root from a device you stop using it on.
+
+**Names.** The certificate covers the container's hostname,
+`<hostname>.lan` and its IP addresses; an address it gets later (a new DHCP
+lease, Tailscale's `100.x`) is added when Caddy next starts. By hand:
+`printserver-tls names`, `printserver-tls add-name NAME`,
+`printserver-tls remove-name NAME` (kept in `TLS_NAMES` in
+`/etc/printserver/printserver.env`).
+
+Caddy renews the certificates by itself (the root lasts 10 years). Backups
+never hold the CA's key, so a container rebuilt from the template has a new
+root to trust again. `bind: permission denied` in `journalctl -u caddy`
+means the container needs nesting (`pct set <ctid> --features nesting=1`).
+
+**The update that brings this** installs Caddy from Debian (if that fails,
+nothing changes) and swaps the page's old self-made certificate for the
+container's CA; the address stays `https://<container address>/`.
 
 ## Raven Compact scanner
 
@@ -232,7 +283,9 @@ tailscale up
 
 and open the link it prints. Then, from any device on your tailnet:
 
-- admin page: `https://printserver.<your-tailnet>.ts.net/`
+- admin page: `https://printserver.<your-tailnet>.ts.net/`, after
+  `printserver-tls add-name printserver.<your-tailnet>.ts.net` (the
+  certificate covers only the names it lists; see [HTTPS](#https))
 - printers: add one on a computer as `ipp://printserver.<your-tailnet>.ts.net:631/printers/<queue name>`
 - scanner: `http://printserver.<your-tailnet>.ts.net:8090/`
 
