@@ -246,6 +246,17 @@
           </div>
           <label class="inline"><input type="checkbox" id="update-auto"> Install new releases automatically, once a night</label>
         </div>
+        <form class="card" id="token-form" style="max-width:640px">
+          <label for="github-token">GitHub token</label>
+          <p class="small muted">Needed once the repository is private: a fine-grained token with read-only access to Contents of this
+            repository only. The updater keeps it where only it can read it, and checks for a new release with it as soon as it is saved.
+            <span id="token-state"></span></p>
+          <div class="toolbar">
+            <input id="github-token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…">
+            <button class="primary" type="submit">Save token</button>
+            <button type="button" id="token-clear" hidden>Remove</button>
+          </div>
+        </form>
         <p class="small muted">An update replaces the admin page, the scripts, the service files and the scanner drivers, after backing up
           <span class="mono">/etc/cups</span> and <span class="mono">/etc/printserver</span> into
           <span class="mono">/var/cache/printserver-update</span>. If the new version doesn't start, the old one is put back.

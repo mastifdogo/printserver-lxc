@@ -1,10 +1,12 @@
 # /etc/systemd/system/printserver-update.path: starts the updater the moment
-# the admin page (or first boot) writes its request file.
+# the admin page (or first boot) writes its request file, or a GitHub token
+# saved on the Updates page.
 [Unit]
 Description=Print server: update when the admin page asks
 
 [Path]
 PathExists=/var/lib/printserver/update-config/run-now
+PathExists=/var/lib/printserver/update-config/github-token
 Unit=printserver-update.service
 
 [Install]

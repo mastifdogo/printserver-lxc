@@ -24,20 +24,31 @@ into the Proxmox host into a network one:
 
 1. **Get the template.** It is in the
    [LXC template release](../../releases/tag/lxc-template), always under the
-   same name (its notes have these lines with the checksum). In the Proxmox
-   node's shell:
+   same name. With the repository private there is no public link, so the
+   download needs a GitHub token. Make one at
+   <https://github.com/settings/personal-access-tokens/new>: a
+   **fine-grained** token, *Only select repositories* →
+   `mastifdogo/printserver-lxc`, *Repository permissions* → **Contents:
+   Read-only**, nothing else. The same token goes into the container
+   afterwards, so it can update itself. In the Proxmox node's shell:
 
    ```sh
-   wget -O /var/lib/vz/template/cache/debian-13-printserver_amd64.tar.zst \
-     https://github.com/mastifdogo/printserver-lxc/releases/download/lxc-template/debian-13-printserver_amd64.tar.zst
-   wget -O /root/pve-printserver-setup.sh \
-     https://github.com/mastifdogo/printserver-lxc/releases/download/lxc-template/pve-printserver-setup.sh
+   read -rs GITHUB_TOKEN && export GITHUB_TOKEN     # paste the token, then Enter
+   for f in deploy/pve-template.sh deploy/host/pve-printserver-setup.sh; do
+     curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github.raw" \
+       -o /root/$(basename $f) https://api.github.com/repos/mastifdogo/printserver-lxc/contents/$f
+   done
+   sh /root/pve-template.sh download
    ```
 
-   Or in the web interface: local → CT Templates → **Download from URL**
-   with the first address. The template isn't rebuilt for every release: a
-   new container installs the newest release by itself on its first start
-   (it needs to reach github.com for that; see [Updates](#updates)).
+   That saves `/var/lib/vz/template/cache/debian-13-printserver_amd64.tar.zst`
+   after checking it against the release's `SHA256SUMS`. (While the
+   repository is still public, `wget` of
+   `https://github.com/mastifdogo/printserver-lxc/releases/download/lxc-template/debian-13-printserver_amd64.tar.zst`
+   and of `.../pve-printserver-setup.sh` works too.) The template isn't
+   rebuilt for every release: a new container installs the newest release
+   by itself on its first start (it needs to reach github.com for that; see
+   [Updates](#updates)).
 
 2. **Create the container.** Create CT → the template → **Unprivileged:
    yes** → a root password (this is the console password) → 1 core, 512 MB
@@ -56,8 +67,14 @@ into the Proxmox host into a network one:
 
    ```sh
    sh /root/pve-printserver-setup.sh <ctid>
+   sh /root/pve-template.sh token <ctid>     # the GitHub token, for its updates
    pct start <ctid>
    ```
+
+   `pve-template.sh token` writes `/etc/printserver/github-token` inside the
+   container (root-only), so its first start can install the newest release
+   from the private repository. Without it the container still starts, and
+   Settings → Updates says to save a token there.
 
    The script adds four lines to `/etc/pve/lxc/<ctid>.conf` (the host's USB
    devices and `/dev/net/tun`) and a udev rule on the host that lets the
@@ -227,6 +244,14 @@ them:
   template built months ago is up to date within minutes.
 
 By hand: `pct exec <ctid> -- printserver-update install`.
+
+**A private repository** needs a read-only GitHub token: under Settings →
+Updates → **GitHub token**, save a fine-grained token with **Contents:
+Read-only** on this repository only. The page hands it to the updater, which
+keeps it in `/etc/printserver/github-token` (root, 0600), finds and downloads
+releases through GitHub's API with it (the token goes to `api.github.com`
+only), and checks for a new release straight away. **Remove** forgets it.
+When it expires the Updates page says GitHub refused it: save a new one.
 
 An update replaces the admin page, the scripts, the service files and the
 scanner drivers (the Raven Compact driver, AirSane). Before it does, it backs

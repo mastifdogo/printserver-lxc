@@ -50,6 +50,7 @@ DAY = 20 * 3600  # "once a night", with room for the timer's random delay
 # What a backup holds, relative to ROOT, and what it leaves out.
 INCLUDE = ["etc/cups", "etc/printserver", "etc/sane.d/raven-compact-*.txt"]
 EXCLUDE = ["etc/printserver/admin.hash", "etc/printserver/must-change-password", "etc/printserver/backup.json",
+           "etc/printserver/github-token", "etc/printserver/github-token.new",
            "etc/cups/ssl"]
 # What a restore may write: the same places, nothing else.
 RESTORE_OK = ("etc/cups/", "etc/printserver/", "etc/sane.d/raven-compact-")

@@ -391,6 +391,9 @@ def update_status():
     status["running"] = status["requested"] or status.get("state") == "running" or \
         run(["systemctl", "is-active", "printserver-update.service"])[1].strip() == "activating"
     status["auto"] = read_text(os.path.join(UPDATE_CONFIG, "auto")) == "on"
+    # Whether the updater has a GitHub token (never the token itself), or is about to take one.
+    status["token"] = "pending" if os.path.exists(os.path.join(UPDATE_CONFIG, "github-token")) else \
+        (status.get("token") if status.get("token") in ("saved", "none") else "")
     return status
 
 
@@ -804,6 +807,19 @@ class Handler(BaseHTTPRequestHandler):
             ask_updater("run-now")
         elif parts == ["update", "auto"]:
             ask_updater("auto", "on" if body.get("on") is True else "off")
+        elif parts == ["update", "token"]:
+            # A read-only GitHub token, needed once the repository is private; the
+            # updater moves it into /etc/printserver/github-token and checks with it.
+            token = "clear" if body.get("clear") is True else str(body.get("token") or "").strip()
+            if token != "clear" and not re.match(r"^[A-Za-z0-9_]{20,255}$", token):
+                raise Refused("That doesn't look like a GitHub token (github_pat_… or ghp_…). Nothing was saved.")
+            os.makedirs(UPDATE_CONFIG, mode=0o750, exist_ok=True)
+            path = os.path.join(UPDATE_CONFIG, "github-token")
+            if os.path.lexists(path):
+                os.remove(path)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(token + "\n")
         else:
             raise Refused("Not found.")
 

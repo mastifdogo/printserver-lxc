@@ -252,6 +252,8 @@ function renderUpdate(u) {
   $('update-run').disabled = running;
   $('update-run').textContent = running ? 'Working…' : 'Check now';
   $('update-auto').checked = !!u.auto;
+  $('token-state').textContent = u.token === 'pending' ? 'Handing the token to the updater…' : u.token === 'saved' ? 'A token is saved.' : 'No token is saved.';
+  $('token-clear').hidden = u.token !== 'saved';
   if (running) waitForUpdate();
 }
 
@@ -449,6 +451,12 @@ $('raven-preview').addEventListener('click', (e) => ravenScan(e.target, '/api/ra
 $('rescan').addEventListener('click', (e) => act(e.target, () => api('/api/rescan', {}), 'Printing and scanning services restarted.'));
 $('update-run').addEventListener('click', (e) => act(e.target, () => api('/api/update/run', {}),
   'Looking for a new release. If there is one it is installed, and this page reloads when it is done.'));
+$('token-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  act(e.submitter, async () => { await api('/api/update/token', {token: $('github-token').value}); $('github-token').value = ''; },
+    'Token saved. The updater checks for a new release with it.');
+});
+$('token-clear').addEventListener('click', (e) => act(e.target, () => api('/api/update/token', {clear: true}), 'Token removed.'));
 $('update-auto').addEventListener('change', (e) => act(null, () => api('/api/update/auto', {on: e.target.checked}),
   e.target.checked ? 'New releases will be installed automatically, once a night.' : 'Automatic updates are off.'));
 for (const id of Object.values(BACKUP_FIELDS)) $(id).addEventListener('input', backupLabel);

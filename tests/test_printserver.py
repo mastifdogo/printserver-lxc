@@ -155,6 +155,28 @@ class FirstPassword(unittest.TestCase):
         self.assertEqual(self.call("/api/login", {"password": "generated-one"})[0], 401)
         self.assertEqual(self.call("/api/login", {"password": "abcd"}), (200, {"ok": True, "must_change": False}))
 
+    def test_a_github_token_is_handed_to_the_updater(self):
+        saved_cfg = admin.UPDATE_CONFIG
+        admin.UPDATE_CONFIG = self.tmp.name + "/update-config"
+        try:
+            admin.set_password("mine")
+            self.call("/api/login", {"password": "mine"})
+            token = "github_pat_" + "a" * 40
+            for bad in ("", "short", "github_pat_aaaaaaaaaaaaaaaaaaaaaaaa; reboot"):
+                self.assertEqual(self.call("/api/update/token", {"token": bad})[0], 400)
+            self.assertFalse(os.path.exists(admin.UPDATE_CONFIG + "/github-token"))
+            self.assertEqual(self.call("/api/update/token", {"token": " %s\n" % token})[0], 200)
+            req = admin.UPDATE_CONFIG + "/github-token"
+            with open(req) as f:
+                self.assertEqual(f.read(), token + "\n")
+            self.assertEqual(os.stat(req).st_mode & 0o777, 0o600)
+            self.assertEqual(admin.update_status()["token"], "pending")
+            self.assertEqual(self.call("/api/update/token", {"clear": True})[0], 200)
+            with open(req) as f:
+                self.assertEqual(f.read(), "clear\n")
+        finally:
+            admin.UPDATE_CONFIG = saved_cfg
+
     def test_reset_asks_again(self):
         admin.set_password("mine")
         self.assertFalse(os.path.exists(admin.MUST_CHANGE))
@@ -207,11 +229,18 @@ def release_tarball(tag, root, broken=False):
     return buf.getvalue()
 
 
+GOOD_TOKEN = "github_pat_" + "a" * 40
+
+
 class PretendGitHub(http.server.BaseHTTPRequestHandler):
-    """github.com: /releases/latest redirects to the tag, assets are downloads."""
+    """github.com: /releases/latest redirects to the tag, assets are downloads.
+    /api/...: api.github.com, which answers only GOOD_TOKEN. private: github.com
+    answers 404, as for a private repository."""
     files = {}
     latest = None
     seen = []
+    private = False
+    leaks = []
 
     def log_message(self, *a):
         pass
@@ -222,8 +251,41 @@ class PretendGitHub(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.answer()
 
+    def send(self, code, body=b"", head=False, location=None):
+        self.send_response(code)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+
+    def api(self, head):
+        auth = self.headers.get("Authorization", "")
+        if auth != "Bearer " + GOOD_TOKEN:
+            return self.send(401 if auth else 404, head=head)
+        names = sorted(p.rsplit("/", 1)[1] for p in self.files)
+        if self.path == "/api/repos/o/r/releases/latest" and self.latest:
+            body = json.dumps({"tag_name": self.latest, "assets": [{"id": i + 1, "name": n} for i, n in enumerate(names)]})
+            return self.send(200, body.encode(), head)
+        n = self.path.rsplit("/", 1)[-1]
+        if (self.path.startswith("/api/repos/o/r/releases/assets/") and n.isdigit() and 1 <= int(n) <= len(names)
+                and self.headers.get("Accept") == "application/octet-stream"):
+            # on to a signed address on another host
+            port = self.server.server_address[1]
+            return self.send(302, head=head, location="http://localhost:%d/signed/%s/%s" % (port, self.latest, names[int(n) - 1]))
+        return self.send(404, head=head)
+
     def answer(self, head=False):
         PretendGitHub.seen.append(self.path)
+        if self.path.startswith("/api/"):
+            return self.api(head)
+        if self.path.startswith("/signed/"):
+            if self.headers.get("Authorization"):
+                PretendGitHub.leaks.append(self.path)
+            self.path = "/o/r/releases/download/" + self.path[len("/signed/"):]
+        elif self.private:
+            return self.send(404, head=head)
         if self.path == "/o/r/releases/latest" and self.latest:
             self.send_response(302)
             self.send_header("Location", "https://github.com/o/r/releases/tag/%s" % self.latest)
@@ -261,9 +323,10 @@ class Updater(unittest.TestCase):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PretendGitHub)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.health = None
-        self.saved = {k: getattr(update, k) for k in ("DOWNLOADS", "STATE", "SHARE", "ETC", "CACHE", "ROOT",
+        self.saved = {k: getattr(update, k) for k in ("DOWNLOADS", "API", "_note", "STATE", "SHARE", "ETC", "CACHE", "ROOT",
                                                       "CONFIG_DIR", "STATUS_DIR", "STATUS_FILE", "HEALTH_URLS", "healthy")}
         update.DOWNLOADS = "http://127.0.0.1:%d" % self.server.server_address[1]
+        update.API = update.DOWNLOADS + "/api"
         update.ROOT = d
         update.ETC, update.STATE = d + "/etc/printserver", d + "/var/lib/printserver"
         update.SHARE, update.CACHE = d + "/usr/local/share/printserver", d + "/var/cache/printserver-update"
@@ -290,6 +353,8 @@ class Updater(unittest.TestCase):
         real_healthy = update.healthy
         update.healthy = lambda version: real_healthy(version, tries=3, pause=0.1)
         PretendGitHub.files, PretendGitHub.latest, PretendGitHub.seen = {}, None, []
+        PretendGitHub.private, PretendGitHub.leaks = False, []
+        update._assets.clear()
 
     def start_health(self):
         self.health = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health)
@@ -409,6 +474,52 @@ class Updater(unittest.TestCase):
         self.publish("v0.2.0")
         update.run("o/r")  # the same day: not again
         self.assertEqual(update.installed_version(), "v0.1.0")
+
+    def test_a_private_repository_needs_the_token_saved_on_the_page(self):
+        self.publish("v0.1.0")
+        PretendGitHub.private = True
+        self.ask()
+        with self.assertRaisesRegex(update.UpdateError, "private: save a read-only GitHub token on the Updates page"):
+            update.run("o/r")
+        self.ask("github-token", GOOD_TOKEN + "\n")
+        update._note = ""
+        update.run("o/r")
+        self.assertFalse(os.path.exists(update.CONFIG_DIR + "/github-token"))
+        token_file = update.ETC + "/github-token"
+        with open(token_file) as f:
+            self.assertEqual(f.read().strip(), GOOD_TOKEN)
+        self.assertEqual(os.stat(token_file).st_mode & 0o777, 0o600)
+        s = self.status()
+        self.assertEqual((s["state"], update.installed_version(), s["token"]), ("ok", "v0.1.0", "saved"))
+        self.assertTrue(s["message"].startswith("GitHub token saved. Installed v0.1.0"))
+        self.assertNotIn(GOOD_TOKEN, json.dumps(s))
+        self.assertEqual(PretendGitHub.leaks, [])  # the token went to the API only
+        self.ask("github-token", "clear")
+        with self.assertRaisesRegex(update.UpdateError, "private"):  # and without it, the private repository is shut again
+            update.run("o/r")
+        self.assertFalse(os.path.exists(token_file))
+        self.assertEqual(self.status()["token"], "none")
+
+    def test_a_refused_or_malformed_token_or_a_link_is_reported_and_not_kept(self):
+        self.publish("v0.1.0")
+        PretendGitHub.private = True
+        token_file = update.ETC + "/github-token"
+        with open(token_file, "w") as f:
+            f.write("ghp_" + "b" * 36 + "\n")
+        self.ask()
+        with self.assertRaisesRegex(update.UpdateError, "refused the saved token"):
+            update.run("o/r")
+        os.remove(token_file)
+        for junk in ("not a token", "short", "github_pat_aaaaaaaaaaaaaaaaaaaaaaaa;id"):
+            self.ask("github-token", junk)
+            with self.assertRaises(update.UpdateError):
+                update.run("o/r")
+            self.assertFalse(os.path.exists(token_file))
+            self.assertIn("was not saved", self.status()["message"])
+        os.symlink(update.ETC + "/update-repo", update.CONFIG_DIR + "/github-token")
+        self.assertEqual(update.take_token(), "That GitHub token was not saved: it doesn't look like one. ")
+        self.assertFalse(os.path.lexists(update.CONFIG_DIR + "/github-token"))
+        self.assertFalse(os.path.exists(token_file))
 
     def test_repository_comes_from_roots_file(self):
         self.assertEqual(update.repository(), "o/r")

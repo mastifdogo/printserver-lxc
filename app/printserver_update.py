@@ -14,7 +14,9 @@ printserver-update.timer every night. Automatic updates are off until they are
 switched on on the admin page's Updates page, and run at most once a day.
 
 An update: finds the latest release through github.com's own redirect (no
-API call, so GitHub's hourly API limit doesn't apply), downloads it and its
+API call, so GitHub's hourly API limit doesn't apply), or through GitHub's API
+with the read-only token saved on the Updates page (a private repository
+needs one: see take_token), downloads it and its
 SHA256SUMS into a root-only cache and checks the checksum, backs up the
 printer setup (/etc/cups, /etc/printserver), keeps a copy of the installed
 programs, runs the release's own deploy/install.sh (the same script that
@@ -48,6 +50,12 @@ SHARE = os.environ.get("PRINTSERVER_SHARE", "/usr/local/share/printserver")
 CACHE = os.environ.get("PRINTSERVER_UPDATE_CACHE", "/var/cache/printserver-update")
 ROOT = os.environ.get("PRINTSERVER_ROOT", "/")  # where the programs are; tests point it elsewhere
 DOWNLOADS = os.environ.get("PRINTSERVER_GITHUB_DOWNLOADS", "https://github.com")
+API = os.environ.get("PRINTSERVER_GITHUB_API", "https://api.github.com")
+# Root 0600: a read-only GitHub token (Contents: read on this repository only),
+# needed once the repository is private. The admin page hands one over in
+# update-config/github-token; take_token moves it to ETC/github-token.
+TOKEN_NAME = "github-token"
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_]{20,255}$")
 # The admin page's health URL: on 127.0.0.1:8080 behind Caddy; or, on a server from
 # before Caddy, its own https, or plain http without a certificate.
 HEALTH_URLS = os.environ.get("PRINTSERVER_HEALTH_URL",
@@ -129,11 +137,15 @@ def installed_version():
 _started = now()
 
 
+_note = ""  # what take_token said, put before every message of this run
+
+
 def write_status(state, message, **fields):
     """state: running, ok (up to date, or installed), available (a newer one exists,
     nothing installed) or error. Written atomically: the admin page may be reading it."""
-    data = dict(fields, state=state, message=message, installed=installed_version(),
-                started_at=_started, checked_at=None if state == "running" else now())
+    data = dict(fields, state=state, message=_note + message, installed=installed_version(),
+                started_at=_started, checked_at=None if state == "running" else now(),
+                token="saved" if token() else "none")
     os.makedirs(STATUS_DIR, exist_ok=True)
     tmp = STATUS_FILE + ".new"
     with open(tmp, "w") as f:
@@ -141,6 +153,65 @@ def write_status(state, message, **fields):
     os.chmod(tmp, 0o640)
     os.replace(tmp, STATUS_FILE)
     log(message)
+
+
+# --- the GitHub token -------------------------------------------------------------
+
+def token_file():
+    return os.path.join(ETC, TOKEN_NAME)
+
+
+def take_token():
+    """Moves a token the admin page saved (update-config/github-token, or the word
+    "clear") into the root-only token_file(), and deletes the request. Only a regular
+    file is read, never through a link, and only a string that looks like a token is
+    kept. Returns what to tell the page, or None when there was no request."""
+    req = os.path.join(CONFIG_DIR, "github-token")
+    try:
+        st = os.lstat(req)
+    except OSError:
+        return None
+    text = ""
+    if not os.path.islink(req) and os.path.isfile(req) and st.st_size <= 300:
+        try:
+            fd = os.open(req, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd) as f:
+                text = f.read(300).strip()
+        except OSError:
+            text = ""
+    os.remove(req)
+    if text == "clear":
+        try:
+            os.remove(token_file())
+        except FileNotFoundError:
+            pass
+        return "GitHub token removed. "
+    if not TOKEN_RE.match(text):
+        return "That GitHub token was not saved: it doesn't look like one. "
+    os.makedirs(ETC, exist_ok=True)
+    tmp = token_file() + ".new"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, token_file())
+    return "GitHub token saved. "
+
+
+def token():
+    t = read_text(token_file(), 300).split("\n")[0].strip()
+    return t if TOKEN_RE.match(t) else ""
+
+
+def _auth(req):
+    """The token, for GitHub's API only: an unredirected header, so it is not sent on
+    when the API redirects a download to another host."""
+    t = token()
+    if t:
+        req.add_unredirected_header("Authorization", "Bearer " + t)
+    return req
 
 
 # --- talking to GitHub -------------------------------------------------------------
@@ -151,16 +222,49 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def explain_http(code):
+    if code == 401:
+        return "GitHub refused the saved token (it may have expired or been deleted): save a new one on the Updates page."
+    if code == 404 and token():
+        return "GitHub has no published release for this server, or the saved token can't read it (it needs Contents: read)."
     if code in (403, 429):
         return "GitHub is refusing requests from this address for now (%d). Try again in an hour." % code
     if code == 404:
-        return "GitHub has no published release for this server (or the repository is private)."
+        return ("GitHub has no published release for this server, or the repository is private:"
+                " save a read-only GitHub token on the Updates page.")
     return "GitHub answered %d." % code
+
+
+_assets = {}  # name -> API id of the latest release's assets, when found through the API ("" -> the repository)
+
+
+def latest_release_api(repo):
+    """The newest release's tag, through the API with the token (a private repository)."""
+    req = _auth(urllib.request.Request("%s/repos/%s/releases/latest" % (API, repo), headers={
+        "User-Agent": "printserver-update", "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"}))
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = json.loads(r.read(1 << 20))
+    except urllib.error.HTTPError as e:
+        raise UpdateError(explain_http(e.code))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise UpdateError("GitHub could not be reached: %s" % getattr(e, "reason", e))
+    tag = body.get("tag_name") if isinstance(body, dict) else ""
+    if not isinstance(tag, str) or not TAG_RE.match(tag):
+        raise UpdateError("GitHub has no published release for this server.")
+    _assets.clear()
+    _assets[""] = repo
+    for a in body.get("assets") or []:
+        if isinstance(a, dict) and isinstance(a.get("name"), str) and isinstance(a.get("id"), int):
+            _assets[a["name"]] = a["id"]
+    return tag
 
 
 def latest_release(repo):
     """The newest release's tag. github.com answers /releases/latest with a redirect to
-    /releases/tag/<tag>, skipping drafts and pre-releases."""
+    /releases/tag/<tag>, skipping drafts and pre-releases. With a token, the API."""
+    if token():
+        return latest_release_api(repo)
     req = urllib.request.Request("%s/%s/releases/latest" % (DOWNLOADS, repo), method="HEAD",
                                  headers={"User-Agent": "printserver-update"})
     try:
@@ -179,7 +283,13 @@ def latest_release(repo):
 
 
 def fetch(url, path, limit=MAX_BYTES):
-    req = urllib.request.Request(url, headers={"User-Agent": "printserver-update"})
+    name = url.rsplit("/", 1)[-1]
+    if token() and name and name in _assets:
+        # Through the API: it answers with a redirect to a signed address elsewhere.
+        url = "%s/repos/%s/releases/assets/%d" % (API, _assets[""], _assets[name])
+        req = _auth(urllib.request.Request(url, headers={"User-Agent": "printserver-update", "Accept": "application/octet-stream"}))
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": "printserver-update"})
     try:
         with urllib.request.urlopen(req, timeout=120) as r, open(path, "wb") as out:
             total = 0
@@ -384,10 +494,14 @@ def touch(path):
 
 def run(repo):
     """One start of printserver-update.service: do what was asked, or what is due."""
+    global _note
     run_now = os.path.join(CONFIG_DIR, "run-now")
     manual = os.path.exists(run_now)
     if manual:
         os.remove(run_now)  # first: a failing update must not be started over and over by the .path unit
+    note = take_token()
+    if note is not None:
+        _note, manual = note, True  # saving a token counts as "Check now", which tries it
     auto = read_text(os.path.join(CONFIG_DIR, "auto"), 8) == "on"  # only the exact word counts
     os.makedirs(STATUS_DIR, exist_ok=True)
     stamp = os.path.join(STATUS_DIR, ".last-automatic")
