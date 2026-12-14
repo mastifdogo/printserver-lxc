@@ -30,8 +30,9 @@ PACKAGES=(
 	libsane1 libjpeg62-turbo libpng16-16t64 libavahi-client3 libusb-1.0-0
 	# advertising on the LAN
 	avahi-daemon avahi-utils libnss-mdns
-	# HTTPS for the admin page (printserver-tls); openssl prints the root's fingerprint
-	caddy openssl
+	# openssl prints the HTTPS root's fingerprint (Caddy itself is the Caddy
+	# project's package, installed by deploy/install.sh: deploy/caddy-install.sh)
+	openssl
 )
 # Only needed to compile AirSane; removed again before the image is packed.
 BUILD_DEPS=(cmake make g++ libsane-dev libjpeg-dev libpng-dev libavahi-client-dev libusb-1.0-0-dev)
@@ -54,7 +55,7 @@ REQUIRE=(
 	etc/systemd/system/printserver-backup.path var/lib/printserver/backup-config
 	var/lib/printserver/update-config usr/local/share/printserver/version
 	usr/bin/caddy usr/bin/openssl usr/local/sbin/printserver-tls usr/local/share/printserver/motd.sh
-	etc/systemd/system/caddy.service.d/printserver.conf
+	etc/systemd/system/caddy.service.d/printserver.conf usr/local/share/printserver/caddy-install.sh
 )
 # Run once inside the finished image, before it is packed: the admin page's and
 # the updater's code load with the image's Python, and SANE answers.
@@ -223,6 +224,7 @@ MOTD
 
 [ "\$made_policy" = 1 ] && rm -f "\$root/usr/sbin/policy-rc.d"
 [ "\$made_resolv" = 1 ] && rm -f "\$root/etc/resolv.conf"
+in_root sh /usr/local/share/$APP/caddy-install.sh --check || { echo "the image does not have the pinned Caddy" >&2; exit 1; }
 
 # What a person finds missing only on their own server: check it now.
 for f in ${REQUIRE[*]}; do need "\$f"; done

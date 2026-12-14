@@ -22,15 +22,14 @@ if ! command -v python3 >/dev/null 2>&1; then
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3 >/dev/null
 fi
 command -v python3 >/dev/null 2>&1 || { echo "install.sh: python3 could not be installed" >&2; exit 1; }
-# HTTPS for the admin page goes through Caddy (printserver-tls). On a server
-# from before it, Caddy is added here, before anything else changes, so that
-# if apt fails the running version stays as it is. Never while the template is
-# built (no systemd there): its package list has Caddy already.
-if [ -d /run/systemd/system ] && ! command -v caddy >/dev/null 2>&1; then
-	log "installing Caddy (HTTPS for the admin page)"
-	apt-get update -q >/dev/null || { echo "install.sh: apt-get update failed; nothing was changed" >&2; exit 1; }
-	DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends caddy openssl >/dev/null ||
-		{ echo "install.sh: could not install Caddy; nothing was changed" >&2; exit 1; }
+# HTTPS for the admin page goes through Caddy (printserver-tls): the Caddy
+# project's own package, pinned by version and checksum (caddy-install.sh), not
+# Debian's much older one. Done first: on a server from before it, if the
+# download fails nothing has changed and the running version stays; a server
+# that has Caddy already keeps it and is upgraded next time.
+if ! sh "$dep/caddy-install.sh"; then
+	command -v caddy >/dev/null 2>&1 || { echo "install.sh: Caddy could not be installed; nothing was changed" >&2; exit 1; }
+	log "WARNING: Caddy was not upgraded; the installed one is kept"
 fi
 
 install -d "$share" /var/lib/printserver
@@ -74,6 +73,7 @@ install -m 0755 "$dep/files/printserver-status" /usr/local/bin/printserver-statu
 install -m 0755 "$dep/lxc-template/printserver-firstboot.sh" /usr/local/sbin/printserver-firstboot
 install -m 0755 "$dep/files/printserver-tls" /usr/local/sbin/printserver-tls
 install -m 0755 "$dep/files/printserver-motd" "$share/motd.sh"
+install -m 0755 "$dep/caddy-install.sh" "$share/caddy-install.sh"
 # Caddy in front of the admin page: Debian's unit, pointed at our Caddyfile.
 install -d /etc/systemd/system/caddy.service.d /etc/caddy/printserver
 install -m 0644 "$dep/files/caddy-printserver.conf" /etc/systemd/system/caddy.service.d/printserver.conf

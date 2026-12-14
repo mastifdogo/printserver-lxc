@@ -136,6 +136,11 @@ caddyfile() {
 	skip_install_trust
 	# Port 80 is spelled out below instead.
 	auto_https disable_redirects
+	# HTTP/1.1 and HTTP/2 only. HTTP/3 needs UDP port 443 as well, and if
+	# anything else holds that, Caddy does not start at all.
+	servers {
+		protocols h1 h2
+	}
 $(if [ -n "$first_host" ]; then printf '\tdefault_sni %s' "$first_host"; else echo @@; fi)
 }
 

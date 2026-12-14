@@ -174,7 +174,7 @@ never hold the CA's key, so a container rebuilt from the template has a new
 root to trust again. `bind: permission denied` in `journalctl -u caddy`
 means the container needs nesting (`pct set <ctid> --features nesting=1`).
 
-**The update that brings this** installs Caddy from Debian (if that fails,
+**The update that brings this** installs Caddy (the Caddy project's own package, pinned to 2.11.9; if that fails,
 nothing changes) and swaps the page's old self-made certificate for the
 container's CA; the address stays `https://<container address>/`.
 
