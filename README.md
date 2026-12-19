@@ -139,7 +139,7 @@ window's title bar. Settings is a row of tabs:
 | Tailscale | Whether the server is on your tailnet, and its address there. |
 | Settings → Account | Changes the password of this page and of CUPS's own pages (user `admin`, port 631), which still work for anything this page doesn't cover. |
 | Settings → Appearance | Light or dark look (also the sidebar's Theme button). |
-| Settings → Backups | Backups to an NFS export ([Backups](#backups)). |
+| Settings → Backups | Backups to the NAS: the backup folder, or an NFS export ([Backups](#backups)). |
 | Settings → Updates | The installed version, the newest release, "Check now" and automatic updates (the sidebar's Updates link opens it). |
 
 Lost the password: `pct exec <ctid> -- printserver-admin reset-password`
@@ -268,7 +268,20 @@ notes have the one command that adds them.
 
 ## Backups
 
-**Settings → Backups** on the admin page backs up the
+**The way to set them up:** on the Proxmox host, pass a folder on the NAS
+into the container at `/backup`, and the print server writes its backups
+there as plain files:
+
+```sh
+sh pve-template.sh backup <ctid> /mnt/pve/nas/printserver
+pct reboot <ctid>
+```
+
+Step by step, from the NAS's share to a restore:
+[docs/backup-folder.md](docs/backup-folder.md). While the folder is mounted
+it is used, and the NFS export below is not.
+
+**The older way, still there:** **Settings → Backups** on the admin page backs up the
 printer setup to a folder on your NAS every night (around 02:00) and before
 each update, as Ledger does. Fill in the NAS's address, the export path (e.g.
 `/mnt/tank/backups`), a folder inside it, and the user and group ids the

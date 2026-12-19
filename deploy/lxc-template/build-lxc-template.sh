@@ -47,6 +47,7 @@ REQUIRE=(
 	usr/bin/python3 usr/local/sbin/printserver-firstboot usr/local/bin/printserver-status
 	usr/local/sbin/printserver-admin usr/local/sbin/printserver-update usr/local/sbin/printserver-backup
 	usr/local/lib/printserver/nfs_client.py
+	usr/local/lib/printserver/backup_folder.py
 	usr/local/lib/printserver/printserver_admin.py usr/local/lib/printserver/static/index.html
 	etc/systemd/system/printserver-firstboot.service etc/systemd/system/printserver-admin.service
 	etc/systemd/system/printserver-update.service etc/systemd/system/printserver-update.timer

@@ -241,6 +241,65 @@ class Page(Setup):
         self.assertIsNone(self.call("/api/state")[1]["backup"]["settings"])
 
 
+class BackupFolder(Page):
+    """The backup folder the Proxmox host passes in at /backup: used instead of the export while mounted."""
+
+    # Page's own tests are about the NFS export.
+    test_save_test_ask_list_download = None
+    test_needs_sign_in = None
+
+    def setUp(self):
+        super().setUp()
+        self.folder = os.path.join(self.tmp.name, "backup")
+        os.makedirs(self.folder)
+        env = mock.patch.dict(os.environ, {"BACKUP_DIR": self.folder, "BACKUP_DIR_MOUNT_CHECK": "0"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def made(self):
+        d = os.path.join(self.folder, "printserver")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_not_a_mount_is_never_used(self):
+        with mock.patch.dict(os.environ, {"BACKUP_DIR_MOUNT_CHECK": ""}):
+            self.assertIsNone(backup.load_settings())
+
+    def test_backups_go_there_with_nothing_set(self):
+        settings = backup.load_settings()
+        self.assertEqual(settings["folder"], os.path.realpath(self.folder))
+        old = os.path.join(self.folder, "printserver", "printserver-2020-01-01_00-00-00+0000")
+        os.makedirs(old)
+        os.makedirs(backup.CONFIG_DIR)
+        write(backup.CONFIG_DIR + "/run-now", "")
+        backup.run()
+        status = backup.read_status()
+        self.assertEqual(status["state"], "ok", status)
+        [folder] = self.made()
+        self.assertNotEqual(folder, os.path.basename(old))  # older than the days kept: removed
+        with tarfile.open(os.path.join(self.folder, "printserver", folder, backup.ARCHIVE)) as t:
+            self.assertIn("etc/cups/printers.conf", t.getnames())
+        self.assertEqual(self.backups(), [])  # nothing on the NFS export
+        info = self.call("/api/state")[1]["backup"]
+        self.assertEqual(info["label"], os.path.join(os.path.realpath(self.folder), "printserver"))
+        backups = self.call("/api/backup/list")[1]["backups"]
+        self.assertEqual([b["name"] for b in backups], [folder])
+        code, _, data = self.call("/api/backup/download?name=" + urllib.parse.quote(folder, safe=""), raw=True)
+        self.assertEqual(code, 200)
+        with tarfile.open(fileobj=io.BytesIO(data)) as t:
+            self.assertIn("etc/cups/printers.conf", t.getnames())
+
+    def test_the_form_keeps_the_saved_export(self):
+        backup.save_settings(self.settings)
+        self.assertEqual(self.call("/api/backup/settings", {"directory": "print/nightly", "keep_days": 5})[0], 200)
+        with open(backup.SETTINGS) as f:
+            saved = json.load(f)
+        self.assertEqual(saved, dict(self.settings, directory="print/nightly", keep_days=5))
+        self.assertEqual(self.call("/api/backup/settings", {"directory": "../out", "keep_days": 5})[0], 400)
+        code, body = self.call("/api/backup/test", {"directory": "printserver"})
+        self.assertTrue(body["ok"], body)
+        self.assertIn("is writable", body["message"])
+
+
 class BeforeUpdate(Setup):
     def test_a_copy_before_an_update_and_a_failure_doesnt_stop_it(self):
         self.assertEqual(update.backup_to_nfs("v1.0.0", "v1.1.0"), "")  # no export set: nothing

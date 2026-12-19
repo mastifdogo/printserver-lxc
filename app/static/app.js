@@ -285,12 +285,22 @@ function backupForm() {
   for (const [k, id] of Object.entries(BACKUP_FIELDS)) f[k] = ['uid', 'gid', 'keep_days'].includes(k) ? Number($(id).value) : $(id).value.trim();
   return f;
 }
+let backupFolder = '';
 function backupLabel() {
   const f = backupForm();
-  $('backup-label').textContent = (f.server || 'server') + ':' + (f.export || '/export') + (f.directory ? '/' + f.directory.replace(/^\/+/, '') : '');
+  const sub = f.directory ? '/' + f.directory.replace(/^\/+/, '') : '';
+  $('backup-label').textContent = backupFolder ? backupFolder + sub : (f.server || 'server') + ':' + (f.export || '/export') + sub;
 }
 function renderBackup(b) {
   if (!b) return;
+  // The backup folder the Proxmox host passes in (/backup): only the folder inside it and the days count.
+  backupFolder = (b.settings && b.settings.folder) || '';
+  for (const el of document.querySelectorAll('#backups .nfs-only')) el.hidden = !!backupFolder;
+  for (const id of ['backup-server', 'backup-export']) $(id).required = !backupFolder;
+  $('backup-folder-note').hidden = !backupFolder;
+  $('backup-folder-none').hidden = !!backupFolder;
+  $('backup-folder-path').textContent = backupFolder || '/backup';
+  $('backup-directory-label').textContent = backupFolder ? 'Folder inside it' : 'Folder in the export';
   if (!backupFilled && b.settings) {
     for (const [k, id] of Object.entries(BACKUP_FIELDS)) if (b.settings[k] != null) $(id).value = b.settings[k];
     backupFilled = true;
@@ -300,22 +310,22 @@ function renderBackup(b) {
   const kind = b.running ? '' : st.state === 'error' ? 'error' : st.state === 'ok' ? 'ok' : '';
   const text = b.running ? 'Backing up the printer setup…'
     : st.message ? st.message + (st.at ? ' (' + new Date(st.at).toLocaleString() + ')' : '')
-    : b.settings ? 'Saved. The first backup runs tonight, or press "Back up now".' : 'No NFS export is set: nothing is backed up off this server.';
+    : b.settings ? 'Saved. The first backup runs tonight, or press "Back up now".' : 'There is nowhere to back up to: nothing is backed up off this server.';
   put($('backup-notice'), [h('div', {class: 'notice ' + kind, role: 'status'}, text)]);
   $('backup-run').disabled = !b.settings || b.running;
   $('backup-run').textContent = b.running ? 'Working…' : 'Back up now';
-  $('backup-clear').hidden = !b.settings;
+  $('backup-clear').hidden = !b.settings || !!backupFolder;
   if (!b.settings) $('backup-list').replaceChildren();
   else if (!backupListed) { backupListed = true; listBackups(); }
   if (b.running) waitForBackup();
 }
 async function listBackups() {
   const el = $('backup-list');
-  el.replaceChildren(h('p', {class: 'small muted'}, 'Looking at the backups on the export…'));
+  el.replaceChildren(h('p', {class: 'small muted'}, 'Looking at the backups…'));
   try {
     const r = await api('/api/backup/list');
-    if (!r.backups.length) { el.replaceChildren(h('p', {class: 'empty'}, 'No backups on the export yet.')); return; }
-    el.replaceChildren(h('h2', null, 'Backups on the export'), table(['Backup', 'Size', ''], r.backups.map((b) => h('tr', null,
+    if (!r.backups.length) { el.replaceChildren(h('p', {class: 'empty'}, 'No backups there yet.')); return; }
+    el.replaceChildren(h('h2', null, backupFolder ? 'Backups in the backup folder' : 'Backups on the export'), table(['Backup', 'Size', ''], r.backups.map((b) => h('tr', null,
       h('td', {class: 'mono'}, b.name), h('td', {class: 'num'}, size(b.size_bytes)),
       h('td', null, h('a', {class: 'button', href: '/api/backup/download?name=' + encodeURIComponent(b.name), download: b.name + '.tar.gz',
         title: 'Download this backup, to restore it (see "Restoring a backup")'}, 'Download'))))));
@@ -467,7 +477,7 @@ $('backup-form').addEventListener('submit', (e) => {
 });
 $('backup-test').addEventListener('click', async (e) => {
   e.target.disabled = true;
-  put($('backup-notice'), [h('div', {class: 'notice', role: 'status'}, 'Testing the export…')]);
+  put($('backup-notice'), [h('div', {class: 'notice', role: 'status'}, 'Testing…')]);
   try {
     const r = await api('/api/backup/test', backupForm());
     put($('backup-notice'), [h('div', {class: 'notice ' + (r.ok ? 'ok' : 'error'), role: 'status'}, r.message)]);

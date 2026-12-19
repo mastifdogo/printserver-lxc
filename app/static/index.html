@@ -181,26 +181,34 @@
 
       <section data-page="settings/backups" hidden>
         <div class="card" id="backups" style="max-width:640px">
-          <h2 class="first">Backups to an NFS export</h2>
+          <h2 class="first">Backups to the NAS</h2>
           <p class="small muted">Saves the printers (with their drivers), CUPS's settings, this page's settings and the scanner's
             calibration to a folder on your NAS, every night and before each update. Not the admin password: a restored server
             keeps its own.</p>
           <div id="backup-notice"></div>
+          <p class="small muted" id="backup-folder-note" hidden>The Proxmox host mounts the NAS and passes a folder of it into this
+            container at <span class="mono" id="backup-folder-path">/backup</span>. Backups go there as ordinary files, and the NFS
+            export settings are not used while it is there. To move or remove it, change the mount point on the Proxmox host
+            (<span class="mono">docs/backup-folder.md</span>).</p>
+          <p class="small muted" id="backup-folder-none">The way to set backups up: on the Proxmox host, pass a folder on the NAS in
+            at <span class="mono">/backup</span> with <span class="mono">sh pve-template.sh backup &lt;ctid&gt; /mnt/pve/nas/printserver</span>
+            and restart the container (step by step: <span class="mono">docs/backup-folder.md</span>). Or, the older way, fill in an
+            NFS export below.</p>
           <form id="backup-form" class="stack">
-            <div class="row">
+            <div class="row nfs-only">
               <label class="grow">Server <input id="backup-server" required placeholder="nas.local or 192.168.1.20" autocomplete="off"></label>
               <label class="grow">Export path <input id="backup-export" required placeholder="/mnt/tank/backups" autocomplete="off"></label>
-              <label class="grow">Folder in the export <input id="backup-directory" placeholder="printserver" autocomplete="off"></label>
             </div>
             <div class="row">
-              <label>User id <input id="backup-uid" type="number" min="0" value="990" class="narrow"></label>
-              <label>Group id <input id="backup-gid" type="number" min="0" value="990" class="narrow"></label>
+              <label class="grow"><span id="backup-directory-label">Folder in the export</span> <input id="backup-directory" placeholder="printserver" autocomplete="off"></label>
+              <label class="nfs-only">User id <input id="backup-uid" type="number" min="0" value="990" class="narrow"></label>
+              <label class="nfs-only">Group id <input id="backup-gid" type="number" min="0" value="990" class="narrow"></label>
               <label>Keep for (days) <input id="backup-keep" type="number" min="1" max="3650" value="30" required class="narrow"></label>
             </div>
-            <p class="small muted">Shown as <span class="mono" id="backup-label">server:/export</span>. The print server connects
-              over NFSv4.2 itself (TCP port 2049), so nothing is mounted and it works in an unprivileged container. NFS has no
-              password: the files are written as the user and group ids above.</p>
-            <details>
+            <p class="small muted">Shown as <span class="mono" id="backup-label">server:/export</span>.<span class="nfs-only"> The print
+              server connects over NFSv4.2 itself (TCP port 2049), so nothing is mounted and it works in an unprivileged container.
+              NFS has no password: the files are written as the user and group ids above.</span></p>
+            <details class="nfs-only">
               <summary class="small">Setting up the export (TrueNAS and others)</summary>
               <ol class="small">
                 <li>Turn on NFSv4 for the NFS service (TrueNAS: <strong>System → Services → NFS</strong>, enable NFSv4). The print server needs NFS 4.2.</li>

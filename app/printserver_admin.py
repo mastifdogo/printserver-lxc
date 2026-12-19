@@ -21,6 +21,7 @@ import secrets
 import shutil
 import socket
 import ssl
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -414,10 +415,7 @@ def backup_info():
     settings = backup.load_settings()
     status = backup.read_status()
     requested = os.path.exists(os.path.join(backup.CONFIG_DIR, "run-now"))
-    label = ""
-    if settings:
-        t, errors = nfs.check_target(settings.get("server", ""), settings.get("export", ""), settings.get("directory", ""))
-        label = "" if errors else nfs.label(t)
+    label = backup.where(settings)
     return {"settings": settings, "label": label, "status": status,
             "running": requested or status.get("state") == "running"}
 
@@ -437,7 +435,10 @@ FIELD_NAMES = {"server": "server", "export": "export path", "directory": "folder
 
 
 def backup_list():
-    t = backup.target(backup.load_settings() or {})
+    settings = backup.load_settings() or {}
+    if settings.get("folder"):
+        return backup.bf.list_backups(Path(settings["folder"]), settings.get("directory") or "", prefixes=[backup.PREFIX], limit=20)
+    t = backup.target(settings)
     return [dict(b) for b in nfs.list_backups(t, prefixes=[backup.PREFIX], limit=20)]
 
 
@@ -445,10 +446,14 @@ def backup_download(name):
     """One backup's printserver-config.tar.gz, fetched from the export."""
     settings = backup.load_settings()
     if not settings:
-        raise Refused("No NFS export is set.")
+        raise Refused("There is nowhere backups go yet.")
     work = tempfile.mkdtemp(prefix="printserver-fetch-")
     try:
-        nfs.fetch_backup(backup.target(settings), name, os.path.join(work, "backup"), prefixes=[backup.PREFIX])
+        if settings.get("folder"):
+            backup.bf.fetch_backup(Path(settings["folder"]), settings.get("directory") or "", name,
+                                   os.path.join(work, "backup"), prefixes=[backup.PREFIX])
+        else:
+            nfs.fetch_backup(backup.target(settings), name, os.path.join(work, "backup"), prefixes=[backup.PREFIX])
         with open(os.path.join(work, "backup", backup.ARCHIVE), "rb") as f:
             return f.read()
     except FileNotFoundError:
@@ -688,7 +693,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"text": logs((q.get("unit") or [""])[0])})
             else:
                 self.send_json({"error": "Not found."}, 404)
-        except (Refused, backup.BackupError, nfs.NfsError) as e:
+        except (Refused, backup.BackupError, backup.bf.FolderError, nfs.NfsError) as e:
             self.send_json({"error": str(e)}, 400)
 
     do_HEAD = do_GET
@@ -731,7 +736,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             self.send_json(self.change(url.path, body) or {"ok": True})
-        except (Refused, raven.RavenError, backup.BackupError, nfs.NfsError) as e:
+        except (Refused, raven.RavenError, backup.BackupError, backup.bf.FolderError, nfs.NfsError) as e:
             self.send_json({"error": str(e)}, 400)
 
     def login(self, body):
@@ -788,12 +793,20 @@ class Handler(BaseHTTPRequestHandler):
             return raven.preview()
         elif parts == ["raven", "reset"]:
             raven.reset(str(body.get("what") or ""))
+        elif parts == ["backup", "settings"] and backup.bf.mounted():
+            _, errors = backup.save_folder_settings(body)
+            if errors:
+                raise Refused(" ".join("%s %s." % (FIELD_NAMES.get(k, k).capitalize(), v) for k, v in errors.items()))
         elif parts == ["backup", "settings"]:
             t = backup_form(body)
             backup.save_settings({"server": t.server, "export": t.export, "directory": t.directory,
                                   "uid": t.uid, "gid": t.gid, "keep_days": t.keep_days})
         elif parts == ["backup", "clear"]:
             backup.clear_settings()
+        elif parts == ["backup", "test"] and backup.bf.mounted():
+            ok, message, _ = backup.bf.test(backup.bf.mounted(), str(body.get("directory") or "").strip(),
+                                            uid=os.getuid(), app="The print server")
+            return {"ok": ok, "message": message}
         elif parts == ["backup", "test"]:
             ok, message, _ = nfs.test_target(backup_form(body), app="The print server")
             return {"ok": ok, "message": message}

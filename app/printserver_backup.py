@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Backs up the printer setup to an NFS export, as Ledger does
-(Settings → Backups on the admin page).
+"""Backs up the printer setup to the NAS, as Ledger does: to the backup
+folder the Proxmox host passes in at /backup (docs/backup-folder.md), or
+else to an NFS export set on the admin page (Settings → Backups).
 
   printserver-backup                what printserver-backup.service runs: a backup when
                                     the admin page asks (backup-config/run-now) or when
@@ -19,8 +20,10 @@ holding printserver-config.tar.gz: /etc/cups (printers, their PPDs,
 cupsd.conf), /etc/printserver and the Raven Compact's calibration in
 /etc/sane.d. Not in it: the admin page's password hash and CUPS's own TLS key,
 which belong to one container; a restored container keeps its own password.
-The export is written over NFSv4.2 by nfs_client.py (nothing is mounted), and
-backups older than the days to keep are removed.
+The backup folder is written as ordinary files (backup_folder.py); the export
+over NFSv4.2 by nfs_client.py (nothing is mounted). While the backup folder
+is mounted it is used and the export is not. Backups older than the days to
+keep are removed.
 """
 import datetime
 import fcntl
@@ -34,6 +37,9 @@ import tarfile
 import tempfile
 import time
 
+from pathlib import Path
+
+import backup_folder as bf
 import nfs_client as nfs
 
 ETC = os.environ.get("PRINTSERVER_ETC", "/etc/printserver")
@@ -60,6 +66,10 @@ class BackupError(Exception):
     pass
 
 
+NOT_SET = ("There is nowhere to back up to: pass a backup folder on the NAS in from the Proxmox host "
+           "(sh pve-template.sh backup <ctid> <folder>), or set an NFS export (admin page → Settings → Backups).")
+
+
 def log(msg):
     print("printserver-backup: %s" % msg, flush=True)
 
@@ -70,14 +80,54 @@ def now_iso():
 
 # --- settings ------------------------------------------------------------------------
 
+FOLDER_DEFAULTS = {"directory": "printserver", "keep_days": 30}
+
+
 def load_settings():
-    """The saved settings as a dict, or None when no NFS export is set."""
+    """The settings as a dict, or None when there is nowhere to back up to.
+
+    While the backup folder is mounted: its path as "folder" (found, never
+    saved), with the saved folder inside it and days to keep. Otherwise the
+    saved NFS export, if one is set."""
     try:
         with open(SETTINGS) as f:
             data = json.load(f)
     except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) and data.get("server") else None
+        data = None
+    data = data if isinstance(data, dict) else None
+    root = bf.mounted()
+    if root is not None:
+        out = dict(FOLDER_DEFAULTS)
+        out.update({k: v for k, v in (data or {}).items() if k != "folder"})
+        out["folder"] = str(root)
+        return out
+    return data if data and data.get("server") else None
+
+
+def saved_settings():
+    """What is saved in backup.json (the NFS export), without the backup folder."""
+    try:
+        with open(SETTINGS) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def keep_days(settings):
+    k = settings.get("keep_days")
+    return k if isinstance(k, int) and 1 <= k <= 3650 else 30
+
+
+def where(settings):
+    """Where backups go, for the page and messages."""
+    if settings and settings.get("folder"):
+        d = settings.get("directory") or ""
+        return os.path.join(settings["folder"], d) if d else settings["folder"]
+    if settings:
+        t, errors = nfs.check_target(settings.get("server", ""), settings.get("export", ""), settings.get("directory", ""))
+        return "" if errors else nfs.label(t)
+    return ""
 
 
 def target(settings):
@@ -91,6 +141,28 @@ def target(settings):
     return t
 
 
+def save_folder_settings(form):
+    """The form while the backup folder is mounted: only the folder inside it and the days to keep.
+    The saved NFS export is kept as it is, for when the backup folder goes away."""
+    t, errors = nfs.check_target("nas", "/export", str(form.get("directory") or "").strip(), 990, 990, form.get("keep_days", 30))
+    errors = {k: v for k, v in errors.items() if k in ("directory", "keep_days")}
+    if errors:
+        return None, errors
+    settings = saved_settings()
+    settings.pop("folder", None)
+    settings.update(directory=t.directory, keep_days=t.keep_days)
+    _write(settings)
+    return settings, {}
+
+
+def _write(settings):
+    os.makedirs(ETC, exist_ok=True)
+    tmp = SETTINGS + ".new"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(settings, f)
+    os.replace(tmp, SETTINGS)
+
+
 def save_settings(form):
     """Checks and saves the admin page's form; returns (settings, {field: problem})."""
     t, errors = nfs.check_target(str(form.get("server") or "").strip(), str(form.get("export") or "").strip(),
@@ -100,11 +172,7 @@ def save_settings(form):
         return None, errors
     settings = {"server": t.server, "export": t.export, "directory": t.directory, "uid": t.uid, "gid": t.gid,
                 "keep_days": t.keep_days}
-    os.makedirs(ETC, exist_ok=True)
-    tmp = SETTINGS + ".new"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump(settings, f)
-    os.replace(tmp, SETTINGS)
+    _write(settings)
     return settings, {}
 
 
@@ -194,18 +262,23 @@ def restore_archive(path):
 # --- what the commands do ---------------------------------------------------------------
 
 def backup_now(reason="", settings=None):
-    """One backup to the NFS export; returns the message. Raises BackupError."""
+    """One backup to the backup folder or the NFS export; returns the message. Raises BackupError."""
     settings = settings or load_settings()
     if not settings:
-        raise BackupError("No NFS export is set for backups (admin page → Settings → Backups).")
-    t = target(settings)
+        raise BackupError(NOT_SET)
+    root = settings.get("folder")
+    t = None if root else target(settings)
     work = tempfile.mkdtemp(prefix="printserver-backup-")
     try:
         archive = os.path.join(work, ARCHIVE)
         files = make_archive(archive)
         folder = nfs.backup_folder_name(PREFIX)
-        message = nfs.save_backup(t, folder, [(archive, ARCHIVE)], prefixes=[PREFIX], app="The print server")
-    except nfs.NfsError as e:
+        if root:
+            message = bf.save_backup(Path(root), settings.get("directory") or "", folder, [(archive, ARCHIVE)],
+                                     keep_days(settings), prefixes=[PREFIX], uid=os.getuid(), app="The print server")
+        else:
+            message = nfs.save_backup(t, folder, [(archive, ARCHIVE)], prefixes=[PREFIX], app="The print server")
+    except (nfs.NfsError, bf.FolderError) as e:
         raise BackupError(str(e))
     except OSError as e:
         raise BackupError("the backup could not be made: %s" % e)
@@ -230,7 +303,7 @@ def run():
     settings = load_settings()
     if not settings:
         if manual:
-            write_status("error", "No NFS export is set for backups.")
+            write_status("error", NOT_SET)
         return
     os.makedirs(STATUS_DIR, exist_ok=True)
     stamp = os.path.join(STATUS_DIR, ".last-nightly")
