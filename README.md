@@ -335,6 +335,52 @@ from the tailnet they can't add it; computers can.
 If `tailscale up` says the service isn't running, the host hasn't passed in
 `/dev/net/tun`: run step 3 and `pct reboot <ctid>`.
 
+## Outside access through the VPS (Pocket ID)
+
+Only if the admin page is also reached from the internet: a public VPS runs Caddy
+with oauth2-proxy signing in through Pocket ID, and sends requests home
+through a WireGuard tunnel to a gateway container on the LAN. Every such
+request reaches the admin page from the gateway's LAN address, so the admin page checks the
+sign-in again itself: a request from that address needs a valid Pocket ID
+ID token in `Authorization: Bearer` (signature against Pocket ID's keys,
+issuer, audience, expiry, and the user in the print server's group), or it gets 401
+(no or bad token), 403 (not in the group) or 503 (Pocket ID can't be
+reached). Nothing is ever let through unchecked, whatever the VPS's Caddy
+does. The page's own password still follows. Printing and scanning (CUPS on port 631, AirSane) aren't published this way: only the admin page is. The rest of the LAN is not affected.
+
+The settings are a file written from the Proxmox host, never from a web
+page, so a stolen web session can't turn the check off. Write it **before**
+adding the admin page to the VPS's Caddyfile:
+
+```sh
+cat > outside-auth.conf <<'CONF'
+GATEWAY_IP=192.168.1.40              # the gateway container's fixed LAN address
+ISSUER=https://id.example.com        # Pocket ID
+AUDIENCE=<oauth2-proxy's client ID in Pocket ID>
+GROUP=printserver                         # Pocket ID group allowed in
+# JWKS_URL=...  only if Pocket ID's jwks_uri isn't ISSUER/.well-known/jwks.json
+CONF
+pct exec <ctid> -- sh -c 'install -m 0600 -o root -g root /dev/stdin /etc/printserver/outside-auth.conf && systemctl restart printserver-admin' < outside-auth.conf
+```
+
+The Tailscale page shows "Outside access: checked through Pocket ID" with the gateway
+and group, or "not published" when there is no file. A file with a setting
+missing or wrong stops the admin page from starting (`journalctl -u printserver-admin` names it)
+rather than leaving it unchecked. To stop publishing, remove the VPS's
+Caddyfile entry first, then `pct exec <ctid> -- sh -c 'rm /etc/printserver/outside-auth.conf && systemctl restart printserver-admin'`.
+Updates and backups leave the file alone.
+
+On the VPS: oauth2-proxy with `--set-authorization-header=true`, scope
+`openid email profile groups`, and `--cookie-refresh` shorter than Pocket
+ID's ID token lifetime; Caddy's `forward_auth` with
+`copy_headers Authorization`; and `reverse_proxy https://<container-ip>`
+trusting the container's root (`/ca.crt`, copied to the VPS) with
+`tls_trust_pool file ...`, never `tls_insecure_skip_verify`.
+
+Check from the gateway container: `curl --cacert root.crt -i https://<printserver-ip>/`
+gives 401, and so does adding `-H 'X-Forwarded-For: 10.0.0.9'`. From
+another LAN machine the page opens as before.
+
 ## When something doesn't show up
 
 The admin page's "USB devices" and "Services" sections first, or

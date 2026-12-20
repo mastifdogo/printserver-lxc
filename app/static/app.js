@@ -118,6 +118,7 @@ async function load() {
   renderUsb(s.usb);
   renderServices(s.services);
   renderTailscale(s.tailscale);
+  renderOutside(s.outside_access, s.outside_conf);
   renderUpdate(s.update);
   renderRaven(s.raven);
   renderBackup(s.backup);
@@ -236,6 +237,14 @@ function renderTailscale(t) {
   else if (t.state === 'Running') box.replaceChildren(h('p', null, badge('connected', 'ok'), ' as ', h('strong', null, t.name || '?'), ' · ' + t.addresses.join(' · ')),
     h('p', {class: 'small muted'}, 'From your tailnet: this page at https://' + (t.name || '<name>') + '/ , printers at ipp://' + (t.name || '<name>') + ':631/printers/<printer name>'));
   else box.replaceChildren(h('p', null, 'Not connected. In the container run ', h('span', {class: 'mono'}, 'tailscale up'), ' and open the link it prints.'));
+}
+
+function renderOutside(o, conf) {
+  $('outside').replaceChildren(h('h2', null, 'Outside access'),
+    o ? h('p', null, badge('checked through Pocket ID', 'ok'), ' Requests from the gateway at ', h('span', {class: 'mono'}, o.gateway_ip),
+          ' need a sign-in at ' + o.issuer + ' by a user in the group ', h('span', {class: 'mono'}, o.group), ', then this page\'s own password.')
+      : h('p', null, 'Not published: this page is reached only on this network and your tailnet.'),
+    h('p', {class: 'small muted'}, 'Set from the Proxmox host in ', h('span', {class: 'mono'}, conf), ', not here.'));
 }
 
 // --- Updates: the page asks, printserver-update (root) does --------------------

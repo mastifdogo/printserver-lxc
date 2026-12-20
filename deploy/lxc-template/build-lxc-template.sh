@@ -20,6 +20,8 @@ PACKAGES=(
 	# a bootable container Proxmox can configure, with a console login
 	systemd-sysv dbus login passwd adduser iproute2 iputils-ping ifupdown isc-dhcp-client
 	openssh-server ca-certificates curl less nano procps tzdata usbutils python3
+	# outside access through the VPS: the admin page checks Pocket ID tokens (outside_auth.py)
+	python3-jwt python3-cryptography
 	# printing
 	cups cups-client cups-filters ipp-usb ssl-cert
 	printer-driver-gutenprint printer-driver-brlaser printer-driver-splix
@@ -60,7 +62,7 @@ REQUIRE=(
 )
 # Run once inside the finished image, before it is packed: the admin page's and
 # the updater's code load with the image's Python, and SANE answers.
-SMOKE_TEST='cd /tmp && python3 -c "import sys; sys.path.insert(0, \"/usr/local/lib/printserver\"); import printserver_admin, printserver_update, printserver_raven, printserver_backup, nfs_client" && scanimage --version'
+SMOKE_TEST='cd /tmp && python3 -c "import sys; sys.path.insert(0, \"/usr/local/lib/printserver\"); import printserver_admin, printserver_update, printserver_raven, printserver_backup, nfs_client, outside_auth, jwt" \&\& scanimage --version'
 # Tailscale's package signing key. The build stops if the downloaded key isn't this one.
 TAILSCALE_KEY_FPR=2596A99EAAB33821893C0A79458CA832957F5868
 

@@ -22,6 +22,15 @@ if ! command -v python3 >/dev/null 2>&1; then
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3 >/dev/null
 fi
 command -v python3 >/dev/null 2>&1 || { echo "install.sh: python3 could not be installed" >&2; exit 1; }
+# PyJWT, for outside access through the VPS (outside_auth.py checks Pocket ID's
+# token). Only needed once /etc/printserver/outside-auth.conf exists; if it can't
+# be installed now the page still runs, and refuses to start once that file is there.
+if ! python3 -c 'import jwt, cryptography' >/dev/null 2>&1; then
+	log "installing python3-jwt"
+	{ apt-get update -q >/dev/null &&
+		DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3-jwt python3-cryptography >/dev/null; } ||
+		log "python3-jwt could not be installed now; outside access through the VPS needs it"
+fi
 # HTTPS for the admin page goes through Caddy (printserver-tls): the Caddy
 # project's own package, pinned by version and checksum (caddy-install.sh), not
 # Debian's much older one. Done first: on a server from before it, if the

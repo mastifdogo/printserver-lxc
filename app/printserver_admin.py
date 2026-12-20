@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The print server's admin page: printers, scanners, USB devices, services
-and updates, behind one password. Python's standard library only.
+and updates, behind one password. Python's standard library only, but for
+Debian's python3-jwt when it is published through the VPS (outside_auth.py).
 
   printserver-admin serve            run the web server (the systemd unit does)
   printserver-admin set-password     read a new admin password from stdin
@@ -31,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import nfs_client as nfs
+import outside_auth
 import printserver_backup as backup
 import printserver_raven as raven
 
@@ -475,6 +477,8 @@ def state():
         "must_change": os.path.exists(MUST_CHANGE),
         "raven": raven.status(),
         "backup": backup_info(),
+        "outside_access": outside_auth.info(Handler.outside),
+        "outside_conf": outside_auth.conf_path(),
     }
 
 
@@ -603,6 +607,7 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 60
     secure = False
     behind_caddy = False
+    outside = None   # outside_auth settings, when published through the VPS
 
     def log_message(self, fmt, *args):
         pass
@@ -647,7 +652,26 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def refuse_outside(self):
+        """Outside access through the VPS (outside_auth.py): from the gateway's address,
+        a valid Pocket ID sign-in before anything else, /health and the page included."""
+        if self.outside is None:
+            return False
+        result = outside_auth.check(self.outside, self.client_address[0], self.headers)
+        if result is None:
+            return False
+        if isinstance(result, dict):
+            print("outside request %s from %s (%s)" % (urlparse(self.path).path, result["user"]["sub"],
+                                                      result["user"].get("email") or "-"), flush=True)
+            return False
+        status, message = result
+        self.send_body(status, (message + "\n").encode(), "text/plain; charset=utf-8",
+                       [("WWW-Authenticate", "Bearer")] if status == 401 else ())
+        return True
+
     def do_GET(self):
+        if self.refuse_outside():
+            return
         url = urlparse(self.path)
         if url.path == "/health":
             # For the updater (is the new version up?) and monitoring; says nothing private.
@@ -707,6 +731,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(200, f.read(), TYPES.get(os.path.splitext(full)[1], "application/octet-stream"))
 
     def do_POST(self):
+        if self.refuse_outside():
+            self.close_connection = True   # the body was not read
+            return
         url = urlparse(self.path)
         # A page on another site must not be able to post here with the admin's cookie.
         origin = self.headers.get("Origin")
@@ -885,6 +912,14 @@ def listen(port, handler):
 
 
 def serve():
+    # A bad settings file stops the page here rather than leaving outside access unchecked.
+    try:
+        Handler.outside = outside_auth.load()
+    except (OSError, ValueError) as e:
+        sys.exit("printserver-admin: %s" % e)
+    if Handler.outside:
+        print("outside access: requests from the gateway %s need a Pocket ID sign-in (group %s)"
+              % (Handler.outside.gateway_ip, Handler.outside.group), flush=True)
     # HTTPS through Caddy (printserver-tls): the page listens on 127.0.0.1 only,
     # and Caddy answers on ports 80 and 443 with this container's own certificate.
     addr = os.environ.get("PRINTSERVER_ADDR", "")

@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      # What the container has for outside access through the VPS (outside_auth.py).
+      - run: sudo apt-get install -y -q --no-install-recommends python3-jwt python3-cryptography
       - run: make test
       - run: make lint
 
