@@ -103,25 +103,29 @@ def check(cfg: OutsideAuth | None, remote_addr: str, headers):
     token = m.group(1)
     try:
         key = cfg.jwks.get_signing_key_from_jwt(token)
-    except jwt.PyJWKClientConnectionError:
-        return 503, "Cannot reach Pocket ID to check the sign-in"
     except jwt.PyJWKClientError as exc:
-        # The key set came back but wasn't usable (not JSON, no keys): Pocket ID's fault, not the token's.
-        if str(exc).startswith("The JWKS endpoint"):
+        # Pocket ID's keys couldn't be fetched (refused, timed out: PyJWKClientConnectionError
+        # from PyJWT 2.8, "Fail to fetch data" before it) or weren't a key set: never let through.
+        text = str(exc)
+        if (type(exc).__name__ == "PyJWKClientConnectionError" or text.startswith("Fail to fetch data")
+                or text.startswith("The JWKS endpoint")):
             return 503, "Cannot reach Pocket ID to check the sign-in"
         return 401, "Pocket ID sign-in is not valid"
     except jwt.PyJWTError:
         return 401, "Pocket ID sign-in is not valid"
     try:
+        # The issuer is checked here rather than by PyJWT, which takes only one
+        # before 2.9 (Debian 12 and Ubuntu 24.04 have older ones).
         claims = jwt.decode(
             token, key.key,
             algorithms=["RS256", "ES256", "EdDSA"],
             audience=cfg.audience,
-            issuer=[cfg.issuer, cfg.issuer + "/"],
             leeway=30,
-            options={"require": ["sub", "exp", "iat"]},
+            options={"require": ["sub", "exp", "iat", "iss"]},
         )
     except jwt.PyJWTError:
+        return 401, "Pocket ID sign-in is not valid"
+    if claims.get("iss") not in (cfg.issuer, cfg.issuer + "/"):
         return 401, "Pocket ID sign-in is not valid"
     groups = claims.get("groups") if isinstance(claims.get("groups"), list) else []
     if cfg.group not in groups:
