@@ -381,6 +381,28 @@ Check from the gateway container: `curl --cacert root.crt -i https://<printserve
 gives 401, and so does adding `-H 'X-Forwarded-For: 10.0.0.9'`. From
 another LAN machine the page opens as before.
 
+## Claude, through the home lab's MCP server
+
+The home lab's MCP server (mastifdogo/mcp-server) can give Claude **read-only**
+access to the print server: the printers and their queues, scanners, the
+services and their logs, and the backups. Connect it from the Proxmox host:
+
+```sh
+sh pve-template.sh connect <mcp-ctid> <printserver-ctid> printserver-admin
+```
+
+That runs `printserver-admin mcp-connection` in this container (as root). It
+makes the API token `mcp-server` and prints the connection file (format
+`mcp-connection/1`: the first address on the certificate, from
+`printserver-tls url`, the token, this container's root certificate and the
+tools). Running it again makes a new token and the old one stops working.
+Pass `--url https://<name>` if the MCP server reaches it by another name.
+
+The token (`Authorization: Bearer pst_...`) reads only `/api/me`,
+`/api/state`, `/api/scanners`, `/api/logs` and `/api/backup/list`; anything
+else, and every change, is refused. Only a hash of it is kept, in
+`/etc/printserver/api-tokens.json` (root only).
+
 ## When something doesn't show up
 
 The admin page's "USB devices" and "Services" sections first, or

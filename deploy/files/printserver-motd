@@ -42,6 +42,8 @@ $motd_web
   What the server sees:   printserver-status
   Tailscale:  tailscale up             (after the host passes in /dev/net/tun)
   Lost the password:      printserver-admin reset-password
+  Claude:                 printserver-admin mcp-connection   (the MCP server's connection file;
+                          from the Proxmox host: pve-template.sh connect in mcp-server)
   Logs:       journalctl -u cups -u airsaned -u ipp-usb-standalone -u caddy
   Updates:    journalctl -u printserver-update   (or the page's Updates)
 

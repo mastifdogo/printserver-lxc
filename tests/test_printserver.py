@@ -183,6 +183,47 @@ class FirstPassword(unittest.TestCase):
         admin.reset_password()
         self.assertTrue(os.path.exists(admin.MUST_CHANGE))
 
+    def get(self, path, token):
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(self.base + path, headers={"Authorization": "Bearer " + token})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def test_api_token_reads_only_what_it_may(self):
+        import urllib.error
+        import urllib.request
+        admin.set_password("generated-one", keep_file=True, must_change=True)   # tokens don't wait for it
+        old = admin.create_api_token("mcp-server")
+        token = admin.create_api_token("mcp-server")
+        self.assertEqual(os.stat(admin.ETC + "/api-tokens.json").st_mode & 0o777, 0o600)
+        self.assertEqual(self.get("/api/me", old), 401)
+        self.assertEqual(self.get("/api/me", "pst_" + "A" * 43), 401)
+        self.assertEqual(self.get("/api/me", token), 200)
+        self.assertEqual(self.get("/api/logs?unit=cups", token), 200)
+        self.assertEqual(self.get("/api/state", token), 200)
+        for path in ("/api/backup/download?name=x", "/api/devices", "/api/drivers", "/api/raven/preview.png"):
+            self.assertEqual(self.get(path, token), 403, path)
+        req = urllib.request.Request(self.base + "/api/update/run", data=b"{}", headers={
+            "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        self.assertEqual(e.exception.code, 403)
+        # Without a token nothing changed: a session is still needed.
+        self.assertEqual(self.call("/api/state")[0], 401)
+
+    def test_connection_file(self):
+        f = admin.mcp_connection_file("https://print.lan/", "pst_x", "")
+        self.assertEqual((f["format"], f["name"], f["base_url"]), ("mcp-connection/1", "printserver", "https://print.lan/api"))
+        self.assertLessEqual(len(f["about"]), 1000)
+        for t in f["tools"]:
+            self.assertNotIn("method", t)
+            self.assertIn("/api" + t["path"].split("?")[0], admin.API_TOKEN_PATHS)
+        self.assertIn("/api" + f["check"], admin.API_TOKEN_PATHS)
+
     def test_health_needs_no_login(self):
         code, body = self.call("/health")
         self.assertEqual(code, 200)

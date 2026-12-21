@@ -8,6 +8,8 @@ Debian's python3-jwt when it is published through the VPS (outside_auth.py).
                                      (--must-change: the next sign-in asks for a new one)
   printserver-admin reset-password   make a new random password and print it; the
                                      next sign-in asks for a new one
+  printserver-admin mcp-connection   make the read-only API token mcp-server and print
+                                     the home lab MCP server's connection file
 
 Every program is started with an argument list, never through a shell, and
 names that come from the browser are checked against patterns first.
@@ -559,6 +561,58 @@ def logs(unit):
     return run(["journalctl", "-u", unit, "-n", "80", "--no-pager", "-o", "short"], timeout=20)[1]
 
 
+# --- read-only API tokens ----------------------------------------------------------
+# For another program, such as the home lab's MCP server (`printserver-admin
+# mcp-connection`). Only a SHA-256 hash of each is kept, in a root-only file. A
+# token reads the few things in API_TOKEN_PATHS and nothing else.
+
+API_TOKEN_RE = re.compile(r"^pst_[A-Za-z0-9_-]{43}$")
+API_TOKEN_PATHS = ("/api/me", "/api/state", "/api/scanners", "/api/logs", "/api/backup/list")
+
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _read_api_tokens():
+    try:
+        with open(os.path.join(ETC, "api-tokens.json")) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def create_api_token(name):
+    """Makes (or replaces) the token with this name; the old one stops working."""
+    if not re.match(r"^[a-z0-9][a-z0-9-]{0,39}$", name):
+        raise ValueError("a token's name is lowercase letters, digits and '-'")
+    token = "pst_" + secrets.token_urlsafe(32)
+    tokens = _read_api_tokens()
+    tokens[name] = {"sha256": _token_hash(token), "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    os.makedirs(ETC, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=ETC, prefix=".api-tokens.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(tokens, f, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, os.path.join(ETC, "api-tokens.json"))
+    return token
+
+
+def api_token_name(authorization):
+    """None without one of our tokens; its name when it is valid; "" when it is not."""
+    m = re.match(r"^Bearer\s+(\S+)$", authorization or "", re.IGNORECASE)
+    if not m or not m.group(1).startswith("pst_"):
+        return None
+    if not API_TOKEN_RE.match(m.group(1)):
+        return ""
+    want = _token_hash(m.group(1))
+    for name, entry in _read_api_tokens().items():
+        if isinstance(entry, dict) and hmac.compare_digest(str(entry.get("sha256", "")), want):
+            return name
+    return ""
+
+
 # --- the web server ---------------------------------------------------------------
 
 class Sessions:
@@ -678,11 +732,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "version": installed_version()})
         if not url.path.startswith("/api/"):
             return self.static(url.path)
-        if not SESSIONS.valid(self.token()):
+        api_token = api_token_name(self.headers.get("Authorization"))
+        if api_token == "":
+            return self.send_json({"error": "This API token is not valid; make a new one with printserver-admin mcp-connection."},
+                                  401, [("WWW-Authenticate", "Bearer")])
+        if api_token is not None:
+            if url.path not in API_TOKEN_PATHS:
+                return self.send_json({"error": "API tokens can't read this."}, 403)
+        elif not SESSIONS.valid(self.token()):
             return self.send_json({"error": "Log in first."}, 401)
         if url.path == "/api/me":
             return self.send_json({"must_change": os.path.exists(MUST_CHANGE), "hostname": socket.gethostname()})
-        if self.must_change():
+        if api_token is None and self.must_change():
             return
         q = parse_qs(url.query)
         try:
@@ -735,6 +796,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True   # the body was not read
             return
         url = urlparse(self.path)
+        if api_token_name(self.headers.get("Authorization")) is not None:
+            self.close_connection = True   # the body was not read
+            return self.send_json({"error": "API tokens can only read."}, 403)
         # A page on another site must not be able to post here with the admin's cookie.
         origin = self.headers.get("Origin")
         if origin and urlparse(origin).netloc != (self.headers.get("Host") or ""):
@@ -952,6 +1016,84 @@ def serve():
     httpsd.serve_forever()
 
 
+MCP_ABOUT = ("The print server: CUPS printers (their state, queue and where they are), scanners, the "
+             "container's services and their logs, updates and backups. Read only: printing, adding a "
+             "printer or changing anything is done on its admin page.")
+
+MCP_TOOLS = [
+    {"name": "status", "title": "Printers and services",
+     "description": "Every printer with its state (idle, printing, stopped), jobs waiting, address and model; the USB "
+                    "devices; each service and whether it runs; the update and backup status.",
+     "path": "/state"},
+    {"name": "scanners", "title": "Scanners",
+     "description": "The scanners SANE finds (USB and network), and the ones shared with Ledger. Takes a few seconds.",
+     "path": "/scanners"},
+    {"name": "logs", "title": "A service's log",
+     "description": "The last 80 lines of one service's log, to see why a printer or scanner misbehaves.",
+     "path": "/logs",
+     "params": {"unit": {"type": "string", "required": True, "description": "The service",
+                         "enum": sorted(set(SERVICES + ["printserver-update", "printserver-firstboot", "printserver-admin"]))}}},
+    {"name": "backups", "title": "Backups", "description": "The backups of the print server's settings, newest first.",
+     "path": "/backup/list"},
+]
+
+
+def mcp_connection_file(base_url, token, ca):
+    return {
+        "format": "mcp-connection/1",
+        "name": "printserver",
+        "title": "Print server",
+        "about": MCP_ABOUT,
+        "base_url": base_url.rstrip("/") + "/api",
+        "token": token,
+        **({"ca": ca} if ca else {}),
+        "check": "/me",
+        "enabled": True,
+        "tools": MCP_TOOLS,
+    }
+
+
+def mcp_connection(args):
+    """Prints the connection file on stdout, and nothing else. Run as root:
+    sh pve-template.sh connect <mcp-ctid> <ctid> printserver-admin (in mastifdogo/mcp-server)."""
+    url = ""
+    while args:
+        a = args.pop(0)
+        if a.startswith("--url="):
+            url = a.split("=", 1)[1]
+        elif a == "--url" and args:
+            url = args.pop(0)
+        else:
+            print("usage: printserver-admin mcp-connection [--url https://print.lan]", file=sys.stderr)
+            return 2
+    ca = ""
+    try:
+        with open("/etc/caddy/printserver/root.crt") as f:
+            ca = f.read()
+    except OSError:
+        pass
+    if not url:
+        try:
+            url = subprocess.run(["printserver-tls", "url"], capture_output=True, text=True, timeout=20).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            url = ""
+        if not ca or not re.match(r"^https://[^<>/\s]+/?$", url):
+            ip = (run(["hostname", "-I"])[1].split() or [""])[0]
+            if not ip:
+                print("can't tell this container's address; pass --url https://<its name>", file=sys.stderr)
+                return 1
+            url = "https://%s" % ip
+            if not ca:
+                print("warning: no Caddy root certificate here; the MCP server must trust this address's certificate", file=sys.stderr)
+    if not re.match(r"^https?://[^/?#\s]+/?$", url):
+        print("--url must be like https://print.lan (no path)", file=sys.stderr)
+        return 2
+    token = create_api_token("mcp-server")
+    print(json.dumps(mcp_connection_file(url, token, ca), indent=2))
+    print("Made the read-only API token mcp-server (any older one stopped working).", file=sys.stderr)
+    return 0
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "serve"
     if cmd == "serve":
@@ -964,6 +1106,8 @@ def main(argv):
             sys.exit("printserver-admin: %s" % e)
         if not ok:
             sys.exit("printserver-admin: the page's password is set, but chpasswd failed: %s" % err)
+    elif cmd == "mcp-connection":
+        sys.exit(mcp_connection(argv[2:]))
     elif cmd == "reset-password":
         print("New admin password: %s\n(also in %s; the next sign-in asks for your own)" % (reset_password(), PW_FILE))
     else:
