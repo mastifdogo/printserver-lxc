@@ -5,7 +5,7 @@
 # boot and by the installer; installed as /usr/local/share/printserver/motd.sh.
 set -eu
 
-PW_FILE=/root/printserver-admin-password
+PW_FILE=/var/lib/printserver/admin/initial-password
 ADMIN_USER="admin"
 
 if [ -s "$PW_FILE" ]; then
@@ -18,7 +18,7 @@ if [ -s /etc/caddy/printserver/root.crt ] && command -v printserver-tls >/dev/nu
 	web=$(printserver-tls url)
 	first=$(printserver-tls names | head -n1)
 	fingerprint=$(printserver-tls fingerprint)
-	motd_web="  Admin page: $web   printers, scanners, updates
+	motd_web="  Admin page: $web   printers, scanners, backups
               $pw_note
   Root cert:  http://$first/ca.crt   install it once on every device,
               after comparing its SHA-256 fingerprint with this one:
@@ -28,7 +28,7 @@ if [ -s /etc/caddy/printserver/root.crt ] && command -v printserver-tls >/dev/nu
   Its root certificate: http://\\4/ca.crt   SHA-256:
   $fingerprint"
 else
-	motd_web="  Admin page: https://<address>/       printers, scanners, updates
+	motd_web="  Admin page: https://<address>/       printers, scanners, backups
               $pw_note"
 	issue_web="  Print server: open https://\\4/ in a web browser"
 fi
@@ -37,15 +37,15 @@ cat >/etc/motd <<MOTD
 
   Print server                       (addresses: hostname -I)
 $motd_web
-  CUPS pages: https://<address>:631/   user $ADMIN_USER, same password
+  CUPS pages: https://<address>:631/   user $ADMIN_USER, the first password until reset-password
   Scanner:    http://<address>:8090/   scan from a browser
   What the server sees:   printserver-status
   Tailscale:  tailscale up             (after the host passes in /dev/net/tun)
-  Lost the password:      printserver-admin reset-password
+  Lost a password:        printserver-admin reset-password   (the page and the CUPS pages)
   Claude:                 printserver-admin mcp-connection   (the MCP server's connection file;
                           from the Proxmox host: pve-template.sh connect in mcp-server)
   Logs:       journalctl -u cups -u airsaned -u ipp-usb-standalone -u caddy
-  Updates:    journalctl -u printserver-update   (or the page's Updates)
+  Updates:    on the Proxmox host: sh pve-template.sh update <ctid>
 
 MOTD
 

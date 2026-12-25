@@ -1,34 +1,26 @@
 #!/usr/bin/env python3
 """Installs the newest release of the print server from GitHub.
 
-  printserver-update           what printserver-update.service runs: acts on a request from the
-                               admin page (update-config/run-now), on an automatic update that is
-                               due (update-config/auto holds "on"), or else looks once a day
-                               whether a newer release exists, installing nothing
-  printserver-update install   install the newest release now, by hand
+  printserver-update install   install the newest release
   printserver-update check     only look whether a newer release exists
 
-printserver-update.path starts the service as soon as run-now appears (the
-admin page's "Check now", or a new container's first boot), and
-printserver-update.timer every night. Automatic updates are off until they are
-switched on on the admin page's Updates page, and run at most once a day.
+Run from the Proxmox host, with "sh pve-template.sh update <ctid>". Nothing in
+the container starts it: no timer, no unit, and the admin page can't ask for it.
 
 An update: finds the latest release through github.com's own redirect (no
 API call, so GitHub's hourly API limit doesn't apply), or through GitHub's API
-with the read-only token saved on the Updates page (a private repository
-needs one: see take_token), downloads it and its
-SHA256SUMS into a root-only cache and checks the checksum, backs up the
-printer setup (/etc/cups, /etc/printserver), keeps a copy of the installed
+with a read-only token (a private repository needs one: "sh pve-template.sh
+token <ctid>" saves it), downloads it and its SHA256SUMS into a root-only
+cache and checks the checksum, backs up the printer setup (/etc/cups,
+/etc/printserver, the admin page's files), keeps a copy of the installed
 programs, runs the release's own deploy/install.sh (the same script that
 built the template), restarts the admin page and puts the copy back if the
-page doesn't answer with the new version. What happened is written to
-update-status/status.json, which the admin page shows. Debian's own packages
-(CUPS, Tailscale) are not touched: apt upgrade does those.
+page doesn't answer with the new version. Debian's own packages (CUPS,
+Tailscale) are not touched: apt upgrade does those.
 
 The repository comes from /etc/printserver/update-repo (owner/name),
 written by the installer.
 """
-import datetime
 import fcntl
 import glob
 import hashlib
@@ -51,9 +43,8 @@ CACHE = os.environ.get("PRINTSERVER_UPDATE_CACHE", "/var/cache/printserver-updat
 ROOT = os.environ.get("PRINTSERVER_ROOT", "/")  # where the programs are; tests point it elsewhere
 DOWNLOADS = os.environ.get("PRINTSERVER_GITHUB_DOWNLOADS", "https://github.com")
 API = os.environ.get("PRINTSERVER_GITHUB_API", "https://api.github.com")
-# Root 0600: a read-only GitHub token (Contents: read on this repository only),
-# needed once the repository is private. The admin page hands one over in
-# update-config/github-token; take_token moves it to ETC/github-token.
+# Root 0600, in ETC: a read-only GitHub token (Contents: read on this repository only),
+# needed once the repository is private. pve-template.sh token writes it.
 TOKEN_NAME = "github-token"
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_]{20,255}$")
 # The admin page's health URL: on 127.0.0.1:8080 behind Caddy; or, on a server from
@@ -64,11 +55,6 @@ DEFAULT_REPO = "mastifdogo/printserver-lxc"
 MAX_BYTES = 50 * 1024 * 1024
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
-DAY = 20 * 3600  # "once a day", with room for the timer's random delay
-
-CONFIG_DIR = os.path.join(STATE, "update-config")  # what the admin page asks for: run-now, auto
-STATUS_DIR = os.path.join(STATE, "update-status")  # status.json, for the admin page
-STATUS_FILE = os.path.join(STATUS_DIR, "status.json")
 
 # What an update replaces, relative to ROOT: copied aside before installing and
 # put back if the new version fails. Printers and settings are not in it
@@ -80,19 +66,17 @@ PROGRAMS = [
     "usr/local/bin/airsaned",
     "etc/systemd/system/printserver-*.service", "etc/systemd/system/printserver-*.timer",
     "etc/systemd/system/printserver-*.path", "etc/systemd/system/ipp-usb-standalone.service",
+    "etc/systemd/system/*.wants/printserver-*",
     "etc/systemd/system/cups.service.d/firstboot.conf",
+    "etc/systemd/system/airsaned.service.d/stop.conf",
     "etc/systemd/system/tailscaled.service.d/needs-tun.conf",
     "usr/lib/*/sane/libsane-avision.so.1.*[0-9]",  # the Raven Compact driver (not the .debian original)
 ]
-BACKUP = ["etc/cups", "etc/printserver"]
+BACKUP = ["etc/cups", "etc/printserver", "var/lib/printserver/admin", "var/lib/printserver/calibration"]
 
 
 class UpdateError(Exception):
     pass
-
-
-def now():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def log(msg):
@@ -132,72 +116,10 @@ def installed_version():
     return read_text(os.path.join(SHARE, "version")) or "unknown"
 
 
-# --- status.json -------------------------------------------------------------------
-
-_started = now()
-
-
-_note = ""  # what take_token said, put before every message of this run
-
-
-def write_status(state, message, **fields):
-    """state: running, ok (up to date, or installed), available (a newer one exists,
-    nothing installed) or error. Written atomically: the admin page may be reading it."""
-    data = dict(fields, state=state, message=_note + message, installed=installed_version(),
-                started_at=_started, checked_at=None if state == "running" else now(),
-                token="saved" if token() else "none")
-    os.makedirs(STATUS_DIR, exist_ok=True)
-    tmp = STATUS_FILE + ".new"
-    with open(tmp, "w") as f:
-        json.dump(data, f)
-    os.chmod(tmp, 0o640)
-    os.replace(tmp, STATUS_FILE)
-    log(message)
-
-
 # --- the GitHub token -------------------------------------------------------------
 
 def token_file():
     return os.path.join(ETC, TOKEN_NAME)
-
-
-def take_token():
-    """Moves a token the admin page saved (update-config/github-token, or the word
-    "clear") into the root-only token_file(), and deletes the request. Only a regular
-    file is read, never through a link, and only a string that looks like a token is
-    kept. Returns what to tell the page, or None when there was no request."""
-    req = os.path.join(CONFIG_DIR, "github-token")
-    try:
-        st = os.lstat(req)
-    except OSError:
-        return None
-    text = ""
-    if not os.path.islink(req) and os.path.isfile(req) and st.st_size <= 300:
-        try:
-            fd = os.open(req, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd) as f:
-                text = f.read(300).strip()
-        except OSError:
-            text = ""
-    os.remove(req)
-    if text == "clear":
-        try:
-            os.remove(token_file())
-        except FileNotFoundError:
-            pass
-        return "GitHub token removed. "
-    if not TOKEN_RE.match(text):
-        return "That GitHub token was not saved: it doesn't look like one. "
-    os.makedirs(ETC, exist_ok=True)
-    tmp = token_file() + ".new"
-    if os.path.lexists(tmp):
-        os.remove(tmp)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, token_file())
-    return "GitHub token saved. "
 
 
 def token():
@@ -223,14 +145,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def explain_http(code):
     if code == 401:
-        return "GitHub refused the saved token (it may have expired or been deleted): save a new one on the Updates page."
+        return "GitHub refused the saved token (it may have expired or been deleted): on the Proxmox host: sh pve-template.sh token <ctid>."
     if code == 404 and token():
         return "GitHub has no published release for this server, or the saved token can't read it (it needs Contents: read)."
     if code in (403, 429):
         return "GitHub is refusing requests from this address for now (%d). Try again in an hour." % code
     if code == 404:
         return ("GitHub has no published release for this server, or the repository is private:"
-                " save a read-only GitHub token on the Updates page.")
+                " on the Proxmox host, sh pve-template.sh token <ctid> saves a read-only GitHub token.")
     return "GitHub answered %d." % code
 
 
@@ -367,26 +289,23 @@ def backup(tag):
     return path
 
 
-def backup_to_nfs(installed, latest):
-    """A copy on the NFS export too, when one is set on the admin page (printserver_backup).
-    A failure there doesn't stop the update: the local backup above was made."""
+def backup_to_nas(installed, latest):
+    """A backup to /backup or the NFS export too, when there is one. printserver-backup
+    makes it, as the user printserver: nothing running as root writes there. A failure
+    doesn't stop the update: the local backup was made."""
+    program = os.path.join(os.path.dirname(os.path.abspath(__file__)), "printserver_backup.py")
     try:
-        import printserver_backup
-    except ImportError:
+        p = subprocess.run([sys.executable, program, "now", "before updating %s to %s" % (installed, latest)],
+                           timeout=1200, stderr=subprocess.PIPE, text=True)
+        code = p.returncode
+        if code not in (0, 3):
+            log(p.stderr.strip())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log("the backup to the NAS failed: %s" % e)
+        code = 1
+    if code == 3:  # nowhere to back up to
         return ""
-    if not printserver_backup.load_settings():
-        return ""
-    try:
-        message = printserver_backup.backup_now("before updating %s to %s" % (installed, latest))
-        printserver_backup.write_status("ok", message)
-        return " and on the NFS export"
-    except Exception as e:  # noqa: BLE001 - whatever went wrong, the update goes on
-        log("the backup to the NFS export failed: %s" % e)
-        try:
-            printserver_backup.write_status("error", "The backup before the update failed: %s" % e)
-        except OSError:
-            pass
-        return " (the copy on the NFS export failed: see Settings → Backups)"
+    return " and on the NAS" if code == 0 else " (the copy on the NAS failed: see Settings → Backups)"
 
 
 def keep_copy():
@@ -399,7 +318,11 @@ def put_back(copy):
     lib = os.path.join(ROOT, "usr/local/lib/printserver")
     shutil.rmtree(lib, ignore_errors=True)  # files the new version added must not stay behind
     with tarfile.open(copy) as t:
-        t.extractall(ROOT, filter="fully_trusted")  # our own copy of our own files, owners kept
+        for m in t:  # our own copy of our own files, owners kept
+            path = os.path.join(ROOT, m.name)
+            if not m.isdir() and os.path.lexists(path):
+                os.remove(path)  # a program that is running (airsaned) can't be written over, only replaced
+            t.extract(m, ROOT, filter="fully_trusted")
     systemctl("daemon-reload")
     systemctl("restart", "printserver-admin.service")
 
@@ -432,13 +355,12 @@ def healthy(version, tries=30, pause=2):
 
 def check(repo):
     installed = installed_version()
-    write_status("running", "Asking GitHub for the newest release…")
     latest = latest_release(repo)
     newer = is_newer(latest, installed)
     if newer:
-        write_status("available", "Version %s is available." % latest, latest=latest)
+        log("version %s is available (%s is installed)" % (latest, installed))
     else:
-        write_status("ok", "Up to date: %s is the newest release." % installed, latest=latest)
+        log("up to date: %s is installed, %s is the newest release" % (installed, latest))
     return installed, latest, newer
 
 
@@ -452,72 +374,38 @@ def install(repo):
     shutil.rmtree(workdir, ignore_errors=True)
     os.makedirs(workdir, mode=0o700)
     try:
-        write_status("running", "Downloading %s…" % latest, latest=latest)
+        log("downloading %s" % latest)
         root = download_release(repo, latest, workdir)
-        write_status("running", "Backing up the printer setup before installing %s…" % latest, latest=latest)
+        log("backing up the printer setup before installing %s" % latest)
         try:
             saved = backup(latest)
             copy = keep_copy()
         except OSError as e:
             raise UpdateError("the backup failed, so nothing was installed: %s" % e)
-        offsite = backup_to_nfs(installed, latest)
-        write_status("running", "Installing %s…" % latest, latest=latest)
+        offsite = backup_to_nas(installed, latest)
+        log("installing %s" % latest)
         p = subprocess.run(["sh", os.path.join(root, "deploy", "install.sh")], cwd=root)
         if p.returncode != 0:
             put_back(copy)
-            raise UpdateError("the installer of %s failed; %s was put back (journalctl -u printserver-update)"
-                              % (latest, installed))
+            raise UpdateError("the installer of %s failed; %s was put back" % (latest, installed))
         systemctl("daemon-reload")
         systemctl("restart", "printserver-admin.service")
         if not healthy(latest):
             put_back(copy)
-            raise UpdateError("%s did not start correctly; %s was put back" % (latest, installed))
+            raise UpdateError("%s did not start correctly; %s was put back (journalctl -u printserver-admin)"
+                              % (latest, installed))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    write_status("ok", "Installed %s (was %s). The printer setup from before is in %s%s." % (latest, installed, saved, offsite),
-                 latest=latest, previous=installed)
+    log("installed %s (was %s). The printer setup from before is in %s%s." % (latest, installed, saved, offsite))
     return True
 
 
-def older_than(path, seconds):
-    try:
-        return time.time() - os.path.getmtime(path) > seconds
-    except OSError:
-        return True
-
-
-def touch(path):
-    with open(path, "a"):
-        pass
-    os.utime(path)
-
-
-def run(repo):
-    """One start of printserver-update.service: do what was asked, or what is due."""
-    global _note
-    run_now = os.path.join(CONFIG_DIR, "run-now")
-    manual = os.path.exists(run_now)
-    if manual:
-        os.remove(run_now)  # first: a failing update must not be started over and over by the .path unit
-    note = take_token()
-    if note is not None:
-        _note, manual = note, True  # saving a token counts as "Check now", which tries it
-    auto = read_text(os.path.join(CONFIG_DIR, "auto"), 8) == "on"  # only the exact word counts
-    os.makedirs(STATUS_DIR, exist_ok=True)
-    stamp = os.path.join(STATUS_DIR, ".last-automatic")
-    due = auto and older_than(stamp, DAY)
-    if manual or due:
-        if due:
-            touch(stamp)
-        install(repo)
-    elif older_than(STATUS_FILE, DAY):
-        check(repo)  # automatic updates are off: only say on the admin page that one exists
-
-
 def main(argv):
-    cmd = argv[1] if len(argv) > 1 else "run"
-    if cmd not in ("run", "check", "install"):
+    cmd = argv[1] if len(argv) == 2 else ""
+    if cmd not in ("check", "install"):
         sys.exit(__doc__)
+    if os.geteuid() != 0:
+        sys.exit("printserver-update: run it from the Proxmox host: sh pve-template.sh update <ctid>")
     os.makedirs(STATE, exist_ok=True)
     lock = open(os.path.join(STATE, "update.lock"), "w")
     try:
@@ -527,16 +415,11 @@ def main(argv):
     try:
         repo = repository()
         if cmd == "check":
-            installed, latest, newer = check(repo)
-            print("installed %s, latest %s%s" % (installed, latest, ": update available" if newer else ""))
-        elif cmd == "install":
-            install(repo)
+            check(repo)
         else:
-            run(repo)
+            install(repo)
     except UpdateError as e:
-        msg = str(e)
-        write_status("error", "Update failed: " + msg)
-        sys.exit("printserver-update: %s" % msg)
+        sys.exit("printserver-update: update failed: %s" % e)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,23 @@ Type=simple
 ExecStart=/usr/sbin/ipp-usb standalone
 Restart=on-failure
 RestartSec=10
+# As root, as Debian runs it: it opens USB devices and keeps its state in
+# root's /var/ipp-usb. The limits leave it that, the network and nothing else.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

@@ -9,8 +9,8 @@ audience, expiry, and the user in the print server's group. 401, 403, or 503 whe
 can't be reached; never let through. Every other LAN address works as before,
 and the admin page's own login still follows.
 
-Settings: /etc/printserver/outside-auth.conf (root:root 0600; the admin page runs as root), written from the Proxmox
-host only, never from a web page::
+Settings: /etc/printserver/outside-auth.conf (root:printserver 0640: the admin page reads it
+and can't change it), written from the Proxmox host only, never from a web page::
 
     GATEWAY_IP=192.168.1.40
     ISSUER=https://id.example.com

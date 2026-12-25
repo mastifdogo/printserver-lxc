@@ -17,8 +17,8 @@
     <h1>Print server</h1>
     <form id="login-form">
       <label>Admin password <input type="password" id="login-password" autocomplete="current-password" required></label>
-      <p class="small muted">The first password is in <span class="mono">/root/printserver-admin-password</span> inside the container
-        (on the Proxmox host: <span class="mono">pct exec &lt;ctid&gt; -- cat /root/printserver-admin-password</span>).</p>
+      <p class="small muted">The first password is in <span class="mono">/var/lib/printserver/admin/initial-password</span> inside the container
+        (on the Proxmox host: <span class="mono">pct exec &lt;ctid&gt; -- cat /var/lib/printserver/admin/initial-password</span>).</p>
       <div class="notice error" id="login-error" role="alert" hidden></div>
       <button class="primary" type="submit">Sign in</button>
     </form>
@@ -35,7 +35,7 @@
       <label>Current password <input type="password" id="pw-current" autocomplete="current-password" required></label>
       <label>New password (at least 4 characters) <input type="password" id="pw-new" autocomplete="new-password" minlength="4" required></label>
       <label>New password again <input type="password" id="pw-again" autocomplete="new-password" minlength="4" required></label>
-      <p class="small muted">The same password signs in to CUPS's own pages on port 631, as user <span class="mono">admin</span>.</p>
+      <p class="small muted">CUPS's own pages on port 631 keep their own password (user <span class="mono">admin</span>).</p>
       <div class="notice error" id="choose-error" role="alert" hidden></div>
       <button class="primary" type="submit" id="choose-save">Save and go on</button>
       <button type="button" id="choose-cancel" hidden>Cancel</button>
@@ -163,7 +163,9 @@
       <section data-page="settings/account" hidden>
         <div class="card" style="max-width:640px">
           <h2 class="first">Admin password</h2>
-          <p class="small muted">Signs in to this page, and to CUPS's own pages on port 631 as user <span class="mono">admin</span>.</p>
+          <p class="small muted">Signs in to this page. CUPS's own pages on port 631 (user <span class="mono">admin</span>) have a
+            password of their own, which this page can't change. To reset both, on the Proxmox host:
+            <span class="mono">pct exec &lt;ctid&gt; -- printserver-admin reset-password</span>.</p>
           <button type="button" id="change-password">Change password</button>
         </div>
       </section>
@@ -236,7 +238,7 @@
               <li>Press <strong>Download</strong> beside the backup above: you get one <span class="mono">.tar.gz</span> file.</li>
               <li>Copy it into the container, e.g. on the Proxmox host:
                 <span class="mono">pct push &lt;ctid&gt; printserver-….tar.gz /root/backup.tar.gz</span></li>
-              <li>In the container, as root: <span class="mono">printserver-backup restore /root/backup.tar.gz</span>.
+              <li>Also on the Proxmox host: <span class="mono">pct exec &lt;ctid&gt; -- printserver-backup restore /root/backup.tar.gz</span>.
                 It puts back the printers, CUPS's settings and the calibration, and restarts CUPS and the scanners.</li>
             </ol>
           </details>
@@ -244,33 +246,15 @@
       </section>
 
       <section data-page="settings/updates" hidden>
-        <div id="update-notice"></div>
         <div class="card" style="max-width:640px">
-        <div class="toolbar">
-            <div><div class="small muted">Installed</div><div class="mono" id="update-installed"></div></div>
-            <div><div class="small muted">Newest release</div><div class="mono" id="update-latest"></div></div>
-            <div><div class="small muted">Last checked</div><div id="update-checked"></div></div>
-            <span class="spacer"></span>
-            <button class="primary" type="button" id="update-run" title="Look for a newer release now and install it">Check now</button>
-          </div>
-          <label class="inline"><input type="checkbox" id="update-auto"> Install new releases automatically, once a night</label>
+          <div class="small muted">Installed</div><div class="mono" id="update-installed"></div>
+          <p>Updates are installed from the Proxmox host, as root in the node's shell:</p>
+          <pre class="log">sh pve-template.sh update &lt;ctid&gt;</pre>
+          <p class="small muted">This page can't start one. An update backs the printer setup up first, then replaces the admin page,
+            the scripts, the service files and the scanner drivers. If the new version doesn't start, the old one is put back.
+            It doesn't touch your printers, and it doesn't update Debian's packages (CUPS, Tailscale): for those, run
+            <span class="mono">apt update &amp;&amp; apt upgrade</span> in the container.</p>
         </div>
-        <form class="card" id="token-form" style="max-width:640px">
-          <label for="github-token">GitHub token</label>
-          <p class="small muted">Needed once the repository is private: a fine-grained token with read-only access to Contents of this
-            repository only. The updater keeps it where only it can read it, and checks for a new release with it as soon as it is saved.
-            <span id="token-state"></span></p>
-          <div class="toolbar">
-            <input id="github-token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…">
-            <button class="primary" type="submit">Save token</button>
-            <button type="button" id="token-clear" hidden>Remove</button>
-          </div>
-        </form>
-        <p class="small muted">An update replaces the admin page, the scripts, the service files and the scanner drivers, after backing up
-          <span class="mono">/etc/cups</span> and <span class="mono">/etc/printserver</span> into
-          <span class="mono">/var/cache/printserver-update</span>. If the new version doesn't start, the old one is put back.
-          It doesn't touch your printers, and it doesn't update Debian's packages (CUPS, Tailscale): for those, run
-          <span class="mono">apt update &amp;&amp; apt upgrade</span> in the container.</p>
       </section>
     </main>
     </div>

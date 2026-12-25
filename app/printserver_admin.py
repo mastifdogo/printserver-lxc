@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The print server's admin page: printers, scanners, USB devices, services
-and updates, behind one password. Python's standard library only, but for
+and backups, behind one password. Python's standard library only, but for
 Debian's python3-jwt when it is published through the VPS (outside_auth.py).
 
   printserver-admin serve            run the web server (the systemd unit does)
@@ -10,6 +10,16 @@ Debian's python3-jwt when it is published through the VPS (outside_auth.py).
                                      next sign-in asks for a new one
   printserver-admin mcp-connection   make the read-only API token mcp-server and print
                                      the home lab MCP server's connection file
+
+The page runs as the user printserver (uid 990), without root. CUPS lets that
+user manage printers and jobs (cups_policy.py). What needs root is a short
+fixed list, ACTIONS: the page creates an empty file with a fixed name, and
+systemd (printserver-restart@.path) does the one thing that name stands for.
+Nothing the browser sends reaches a root command.
+
+set-password and reset-password, run as root from the Proxmox host (pct exec),
+set the password of CUPS's own pages (user admin) as well; the page can't. As
+root, every command gives root up before it touches the page's files.
 
 Every program is started with an argument list, never through a shell, and
 names that come from the browser are checked against patterns first.
@@ -37,22 +47,27 @@ import nfs_client as nfs
 import outside_auth
 import printserver_backup as backup
 import printserver_raven as raven
+import service_user
 
-ETC = os.environ.get("PRINTSERVER_ETC", "/etc/printserver")
 STATE = os.environ.get("PRINTSERVER_STATE", "/var/lib/printserver")
 SHARE = os.environ.get("PRINTSERVER_SHARE", "/usr/local/share/printserver")
-HASH_FILE = os.path.join(ETC, "admin.hash")
-MUST_CHANGE = os.path.join(ETC, "must-change-password")
-UPDATE_CONFIG = os.path.join(STATE, "update-config")  # what this page asks the updater for
-UPDATE_STATUS = os.path.join(STATE, "update-status", "status.json")  # what the updater says
+ADMIN_DIR = os.path.join(STATE, "admin")  # this page's own files: printserver's, 0700
+HASH_FILE = os.path.join(ADMIN_DIR, "admin.hash")
+MUST_CHANGE = os.path.join(ADMIN_DIR, "must-change-password")
+PW_FILE = os.path.join(ADMIN_DIR, "initial-password")  # the generated one, until the admin chooses their own
+TOKENS_FILE = os.path.join(ADMIN_DIR, "api-tokens.json")
+ACTION_DIR = os.path.join(STATE, "actions")  # root's folder, where this page may only create files
 MIN_PASSWORD = 4
-PW_FILE = "/root/printserver-admin-password"
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 CERT = "/etc/ssl/certs/ssl-cert-snakeoil.pem"
 KEY = "/etc/ssl/private/ssl-cert-snakeoil.key"
 ADMIN_USER = "admin"
 
 SERVICES = ["cups", "avahi-daemon", "airsaned", "ipp-usb-standalone", "tailscaled", "ssh"]
+# What the page may have restarted, and nothing else: one printserver-restart@<unit>.path each,
+# enabled by the installer.
+ACTIONS = ["cups", "avahi-daemon", "airsaned", "ipp-usb-standalone"]
+LOGS = SERVICES + ["printserver-firstboot", "printserver-admin", "printserver-backup"]
 RESCAN = ["ipp-usb-standalone", "airsaned", "cups"]
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 URI_RE = re.compile(r"^[a-z][a-z0-9+.-]*:/[!-~]+$")
@@ -98,19 +113,29 @@ def stored_hash():
         return ""
 
 
-def set_password(password, keep_file=False, must_change=False):
-    """The page's password, and the same one for CUPS's own pages. must_change: a
-    generated one, which the next sign-in replaces."""
+def check_new_password(password):
     if len(password) < MIN_PASSWORD:
         raise ValueError("the password needs at least %d characters" % MIN_PASSWORD)
     if "\n" in password or ":" in password:
         raise ValueError("the password can't contain a colon or a line break")
-    os.makedirs(ETC, mode=0o755, exist_ok=True)
-    tmp = HASH_FILE + ".new"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+
+
+def write_private(path, text):
+    """A file only this user can read, replaced in one step."""
+    tmp = path + ".new"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
-        f.write(hash_password(password) + "\n")
-    os.replace(tmp, HASH_FILE)
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def set_password(password, keep_file=False, must_change=False):
+    """The page's password. must_change: a generated one, which the next sign-in
+    replaces. CUPS's own pages have a password of their own: cups_password."""
+    check_new_password(password)
+    write_private(HASH_FILE, hash_password(password) + "\n")
     if must_change:
         open(MUST_CHANGE, "a").close()
     else:
@@ -118,22 +143,18 @@ def set_password(password, keep_file=False, must_change=False):
             os.remove(MUST_CHANGE)
         except OSError:
             pass
-    code, _, err = run(["chpasswd"], stdin="%s:%s\n" % (ADMIN_USER, password))
     if not keep_file:
         try:
             os.remove(PW_FILE)
         except OSError:
             pass
-    return code == 0, err.strip()
 
 
-def reset_password():
-    password = secrets.token_urlsafe(12)
-    set_password(password, keep_file=True, must_change=True)
-    fd = os.open(PW_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(password + "\n")
-    return password
+def cups_password(password):
+    """The password of user admin on CUPS's own pages (port 631). Needs root, so only
+    commands run from the Proxmox host come here, never the page. Returns what went wrong, or ""."""
+    code, _, err = run(["chpasswd"], stdin="%s:%s\n" % (ADMIN_USER, password))
+    return "" if code == 0 else err.strip() or "chpasswd failed"
 
 
 # --- reading what CUPS, SANE and the system say -----------------------------------
@@ -347,7 +368,8 @@ def _can_open(node):
 def services():
     out = []
     for unit in SERVICES:
-        out.append({"unit": unit, "state": run(["systemctl", "is-active", unit])[1].strip() or "unknown"})
+        out.append({"unit": unit, "state": run(["systemctl", "is-active", unit])[1].strip() or "unknown",
+                    "restart": unit in ACTIONS})
     return out
 
 
@@ -383,39 +405,10 @@ def installed_version():
     return read_text(os.path.join(SHARE, "version"), "unknown")
 
 
-def update_status():
-    try:
-        with open(UPDATE_STATUS) as f:
-            status = json.load(f)
-        if not isinstance(status, dict):
-            status = {}
-    except (OSError, ValueError):
-        status = {}
-    status["installed"] = installed_version()
-    status["requested"] = os.path.exists(os.path.join(UPDATE_CONFIG, "run-now"))
-    status["running"] = status["requested"] or status.get("state") == "running" or \
-        run(["systemctl", "is-active", "printserver-update.service"])[1].strip() == "activating"
-    status["auto"] = read_text(os.path.join(UPDATE_CONFIG, "auto")) == "on"
-    # Whether the updater has a GitHub token (never the token itself), or is about to take one.
-    status["token"] = "pending" if os.path.exists(os.path.join(UPDATE_CONFIG, "github-token")) else \
-        (status.get("token") if status.get("token") in ("saved", "none") else "")
-    return status
-
-
-def ask_updater(what, value=None):
-    """The page only asks; printserver-update (root's oneshot) decides and does.
-    run-now: printserver-update.path starts it at once. auto: "on" or "off"."""
-    os.makedirs(UPDATE_CONFIG, mode=0o750, exist_ok=True)
-    path = os.path.join(UPDATE_CONFIG, what)
-    with open(path + ".new", "w") as f:
-        f.write(value or "")
-    os.replace(path + ".new", path)
-
-
 def backup_info():
     """Settings → Backups: the saved NFS export and what the last backup said.
-    The backup itself runs in printserver-backup.service (root's oneshot);
-    this page only saves the settings and asks (backup-config/run-now)."""
+    The backup itself runs in printserver-backup.service; this page only saves
+    the settings and asks (backup-config/run-now)."""
     settings = backup.load_settings()
     status = backup.read_status()
     requested = os.path.exists(os.path.join(backup.CONFIG_DIR, "run-now"))
@@ -474,7 +467,7 @@ def state():
         "usb": usb_devices(),
         "services": services(),
         "tailscale": tailscale(),
-        "update": update_status(),
+        "update": {"installed": installed_version()},
         "password_file": os.path.exists(PW_FILE),
         "must_change": os.path.exists(MUST_CHANGE),
         "raven": raven.status(),
@@ -548,22 +541,59 @@ def printer_action(name, action):
         raise Refused("Unknown action.")
 
 
-def restart(units):
+def ask(action):
+    """Asks for one of the fixed root actions: creates its empty request file."""
+    fd = os.open(os.path.join(ACTION_DIR, action), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+
+
+def restart(units, pickup=15, finish=90, pause=0.3):
+    """Has systemd restart these services, one after the other. The unit names here
+    only choose among ACTIONS; root never reads anything from the page."""
     for unit in units:
         if unit not in SERVICES:
             raise Refused("Unknown service.")
-    must(run(["systemctl", "restart"] + list(units), timeout=90), "Restart failed")
+        if unit not in ACTIONS:
+            raise Refused("This page can't restart %s. On the Proxmox host: pct exec <ctid> -- systemctl restart %s"
+                          % (unit, unit))
+    for unit in units:
+        action, service = "restart-" + unit, "printserver-restart@%s.service" % unit
+        request = os.path.join(ACTION_DIR, action)
+        try:
+            ask(action)
+        except OSError as e:
+            raise Refused("Restart failed: %s" % (e.strerror or e))
+        end = time.time() + pickup
+        while os.path.lexists(request):
+            if time.time() > end:
+                try:
+                    os.remove(request)
+                except OSError:
+                    pass
+                raise Refused("Restart failed: nothing took the request (is printserver-restart@%s.path running?)." % unit)
+            time.sleep(pause)
+        end = time.time() + finish
+        while True:
+            out = run(["systemctl", "show", service, "-p", "ActiveState", "-p", "Result"])[1]
+            shown = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+            if shown.get("ActiveState") not in ("activating", "deactivating", "reloading"):
+                break
+            if time.time() > end:
+                raise Refused("%s has not finished restarting; look at its log." % unit)
+            time.sleep(pause)
+        if shown.get("Result", "success") != "success":
+            raise Refused("Restart failed: look at the log of %s." % unit)
 
 
 def logs(unit):
-    if unit not in SERVICES + ["printserver-update", "printserver-firstboot", "printserver-admin"]:
+    if unit not in LOGS:
         raise Refused("Unknown service.")
     return run(["journalctl", "-u", unit, "-n", "80", "--no-pager", "-o", "short"], timeout=20)[1]
 
 
 # --- read-only API tokens ----------------------------------------------------------
 # For another program, such as the home lab's MCP server (`printserver-admin
-# mcp-connection`). Only a SHA-256 hash of each is kept, in a root-only file. A
+# mcp-connection`). Only a SHA-256 hash of each is kept, in this page's own folder. A
 # token reads the few things in API_TOKEN_PATHS and nothing else.
 
 API_TOKEN_RE = re.compile(r"^pst_[A-Za-z0-9_-]{43}$")
@@ -576,7 +606,7 @@ def _token_hash(token):
 
 def _read_api_tokens():
     try:
-        with open(os.path.join(ETC, "api-tokens.json")) as f:
+        with open(TOKENS_FILE) as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
@@ -590,12 +620,7 @@ def create_api_token(name):
     token = "pst_" + secrets.token_urlsafe(32)
     tokens = _read_api_tokens()
     tokens[name] = {"sha256": _token_hash(token), "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    os.makedirs(ETC, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=ETC, prefix=".api-tokens.")
-    with os.fdopen(fd, "w") as f:
-        json.dump(tokens, f, indent=1)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, os.path.join(ETC, "api-tokens.json"))
+    write_private(TOKENS_FILE, json.dumps(tokens, indent=1))
     return token
 
 
@@ -849,14 +874,11 @@ class Handler(BaseHTTPRequestHandler):
         if not check_password(str(body.get("current") or ""), stored_hash()):
             return self.send_json({"error": "The current password is wrong."}, 400)
         try:
-            ok, err = set_password(str(body.get("new") or ""))
+            set_password(str(body.get("new") or ""))
         except ValueError as e:
             return self.send_json({"error": str(e)[0].upper() + str(e)[1:] + "."}, 400)
         SESSIONS.drop()
         cookie = self.cookie(SESSIONS.new(), SESSION_HOURS * 3600)
-        if not ok:
-            return self.send_json({"error": "The page's password changed, but CUPS's own login did not: " + err},
-                                  400, extra=[cookie])
         self.send_json({"ok": True}, extra=[cookie])
 
     def change(self, path, body):
@@ -907,23 +929,6 @@ class Handler(BaseHTTPRequestHandler):
             os.makedirs(backup.CONFIG_DIR, mode=0o750, exist_ok=True)
             with open(os.path.join(backup.CONFIG_DIR, "run-now"), "w"):
                 pass
-        elif parts == ["update", "run"]:
-            ask_updater("run-now")
-        elif parts == ["update", "auto"]:
-            ask_updater("auto", "on" if body.get("on") is True else "off")
-        elif parts == ["update", "token"]:
-            # A read-only GitHub token, needed once the repository is private; the
-            # updater moves it into /etc/printserver/github-token and checks with it.
-            token = "clear" if body.get("clear") is True else str(body.get("token") or "").strip()
-            if token != "clear" and not re.match(r"^[A-Za-z0-9_]{20,255}$", token):
-                raise Refused("That doesn't look like a GitHub token (github_pat_… or ghp_…). Nothing was saved.")
-            os.makedirs(UPDATE_CONFIG, mode=0o750, exist_ok=True)
-            path = os.path.join(UPDATE_CONFIG, "github-token")
-            if os.path.lexists(path):
-                os.remove(path)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(token + "\n")
         else:
             raise Refused("Not found.")
 
@@ -976,9 +981,15 @@ def listen(port, handler):
 
 
 def serve():
+    if os.geteuid() == 0:
+        sys.exit("printserver-admin: the page does not run as root (systemctl start printserver-admin)")
     # A bad settings file stops the page here rather than leaving outside access unchecked.
     try:
         Handler.outside = outside_auth.load()
+    except PermissionError as e:
+        sys.exit("printserver-admin: %s. On the Proxmox host: pct exec <ctid> -- sh -c "
+                 "'chgrp printserver %s && chmod 0640 %s && systemctl restart printserver-admin'"
+                 % (e, outside_auth.conf_path(), outside_auth.conf_path()))
     except (OSError, ValueError) as e:
         sys.exit("printserver-admin: %s" % e)
     if Handler.outside:
@@ -1017,13 +1028,13 @@ def serve():
 
 
 MCP_ABOUT = ("The print server: CUPS printers (their state, queue and where they are), scanners, the "
-             "container's services and their logs, updates and backups. Read only: printing, adding a "
+             "container's services and their logs, and backups. Read only: printing, adding a "
              "printer or changing anything is done on its admin page.")
 
 MCP_TOOLS = [
     {"name": "status", "title": "Printers and services",
      "description": "Every printer with its state (idle, printing, stopped), jobs waiting, address and model; the USB "
-                    "devices; each service and whether it runs; the update and backup status.",
+                    "devices; each service and whether it runs; the installed version and the backup status.",
      "path": "/state"},
     {"name": "scanners", "title": "Scanners",
      "description": "The scanners SANE finds (USB and network), and the ones shared with Ledger. Takes a few seconds.",
@@ -1032,7 +1043,7 @@ MCP_TOOLS = [
      "description": "The last 80 lines of one service's log, to see why a printer or scanner misbehaves.",
      "path": "/logs",
      "params": {"unit": {"type": "string", "required": True, "description": "The service",
-                         "enum": sorted(set(SERVICES + ["printserver-update", "printserver-firstboot", "printserver-admin"]))}}},
+                         "enum": sorted(LOGS)}}},
     {"name": "backups", "title": "Backups", "description": "The backups of the print server's settings, newest first.",
      "path": "/backup/list"},
 ]
@@ -1054,7 +1065,8 @@ def mcp_connection_file(base_url, token, ca):
 
 
 def mcp_connection(args):
-    """Prints the connection file on stdout, and nothing else. Run as root:
+    """Prints the connection file on stdout, and nothing else. Run as root (printserver-tls
+    reads a root-only file), which it gives up before writing the token:
     sh pve-template.sh connect <mcp-ctid> <ctid> printserver-admin (in mastifdogo/mcp-server)."""
     url = ""
     while args:
@@ -1088,6 +1100,7 @@ def mcp_connection(args):
     if not re.match(r"^https?://[^/?#\s]+/?$", url):
         print("--url must be like https://print.lan (no path)", file=sys.stderr)
         return 2
+    service_user.drop()
     token = create_api_token("mcp-server")
     print(json.dumps(mcp_connection_file(url, token, ca), indent=2))
     print("Made the read-only API token mcp-server (any older one stopped working).", file=sys.stderr)
@@ -1098,18 +1111,34 @@ def main(argv):
     cmd = argv[1] if len(argv) > 1 else "serve"
     if cmd == "serve":
         serve()
-    elif cmd == "set-password":
+    elif cmd in ("set-password", "reset-password"):
+        root = os.geteuid() == 0
         try:
-            ok, err = set_password(sys.stdin.readline().rstrip("\n"), keep_file="--keep-file" in argv,
-                                   must_change="--must-change" in argv)
-        except ValueError as e:
+            if cmd == "set-password":
+                password = sys.stdin.readline().rstrip("\n")
+                check_new_password(password)
+            else:
+                password = secrets.token_urlsafe(12)
+            err = cups_password(password) if root else ""
+            service_user.drop()
+            if cmd == "reset-password":
+                write_private(PW_FILE, password + "\n")
+            set_password(password, keep_file=cmd == "reset-password" or "--keep-file" in argv,
+                         must_change=cmd == "reset-password" or "--must-change" in argv)
+        except (ValueError, OSError, service_user.NoUser) as e:
             sys.exit("printserver-admin: %s" % e)
-        if not ok:
-            sys.exit("printserver-admin: the page's password is set, but chpasswd failed: %s" % err)
+        if cmd == "reset-password":
+            print("New admin password: %s\n(also in %s; the next sign-in asks for your own)" % (password, PW_FILE))
+        if err:
+            sys.exit("printserver-admin: the page's password is set, but not the one of CUPS's own pages: %s" % err)
+        if not root:
+            print("Only the page's password changed: CUPS's own pages (user %s) need this run as root." % ADMIN_USER,
+                  file=sys.stderr)
     elif cmd == "mcp-connection":
-        sys.exit(mcp_connection(argv[2:]))
-    elif cmd == "reset-password":
-        print("New admin password: %s\n(also in %s; the next sign-in asks for your own)" % (reset_password(), PW_FILE))
+        try:
+            sys.exit(mcp_connection(argv[2:]))
+        except (OSError, service_user.NoUser) as e:
+            sys.exit("printserver-admin: %s" % e)
     else:
         sys.exit(__doc__)
 

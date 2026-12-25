@@ -16,9 +16,28 @@ Each backup is a folder named with its date and time, e.g.
 settings, the admin page's settings and the Raven Compact's calibration.
 Not the admin password: a restored server keeps its own.
 
-(The backup runs as the container's root for now, so the folder belongs to
-uid 100000 on the host. That changes when the print server's backup stops
-using root: this guide will say so.)
+The backup is written by the container's user `printserver` (uid 990), not by
+root: nothing that runs as root writes to `/backup`. In an unprivileged
+container that is uid **100990** on the Proxmox host and the NAS.
+
+## Coming from v0.7.0 or older
+
+Those wrote the backups as the container's root, uid 100000 on the host. After
+the update:
+
+- With **Mapall** on the NAS share, nothing changes.
+- Without it, hand the folder and the backups in it over once, on the Proxmox
+  host, or the new backups fail and the old ones can't be listed or removed:
+
+  ```sh
+  chown -R 100990:100990 /mnt/pve/nas/printserver
+  ```
+
+  (`pct config <ctid> | grep mp=/backup` shows your folder.) Do it after the
+  update, not before: the old version makes one last backup as root while it
+  updates. `sh pve-template.sh update <ctid>` checks this and prints the command
+  for your folder. If it says *Operation not permitted*, the share squashes
+  root: run the same `chown` on the NAS.
 
 ## What you need
 
@@ -70,11 +89,11 @@ mkdir -p /mnt/pve/nas/printserver
 ```
 
 Unless the NAS share uses **Mapall** (step 1), give the folder to The print server's
-user. In the container it is `root` (uid 0); in an unprivileged
-container (the default) that is uid 100000 on the host:
+user. In the container it is `printserver` (uid 990); in an unprivileged
+container (the default) that is uid 100990 on the host:
 
 ```sh
-chown 100000:100000 /mnt/pve/nas/printserver
+chown 100990:100990 /mnt/pve/nas/printserver
 chmod 750 /mnt/pve/nas/printserver
 ```
 
@@ -104,7 +123,7 @@ container (vzdump), so the NAS isn't copied into itself.
 
 ```sh
 pct exec <ctid> -- findmnt /backup
-pct exec <ctid> -- runuser -u root -- sh -c 'touch /backup/.test && rm /backup/.test' && echo writable
+pct exec <ctid> -- runuser -u printserver -- sh -c 'touch /backup/.test && rm /backup/.test' && echo writable
 ```
 
 Then on the admin page: **Settings → Backups** now shows the backup folder
@@ -136,14 +155,15 @@ ls /mnt/pve/nas/printserver/printserver
 1. **Settings → Backups**: press **Download** beside the backup you want
    (or copy `printserver-config.tar.gz` straight from the NAS folder).
 2. Put it in the container: `pct push <ctid> printserver-config.tar.gz /root/backup.tar.gz`
-3. In the container, as root: `printserver-backup restore /root/backup.tar.gz`.
-   CUPS and the scanners restart with the restored setup.
+3. Also on the host: `pct exec <ctid> -- printserver-backup restore /root/backup.tar.gz`.
+   CUPS and the scanners restart with the restored setup. Only the files a
+   backup is expected to hold are taken from it; it names the ones it left alone.
 
 ## Troubleshooting
 
 | What you see | Why, and what to do |
 |---|---|
-| *Permission denied* | The print server's user (uid 100000 on the host) can't write the folder: step 3, or Mapall on the NAS. |
+| *Permission denied* | The print server's user (uid 100990 on the host) can't write the folder: step 3, or Mapall on the NAS. After updating from v0.7.0: [the `chown`](#coming-from-v070-or-older). |
 | `findmnt /backup` prints nothing | The mount point is missing or the container wasn't restarted: `pct config <ctid> \| grep /backup`, then `pct reboot <ctid>`. |
 | The container won't start after adding it | The host folder doesn't exist (the NAS wasn't mounted when it started): check `ls /mnt/pve/nas` on the host. |
 | *Read-only file system* | The mount point has `ro=1`: `pct set <ctid> -mpN /mnt/pve/nas/printserver,mp=/backup` without it. |

@@ -1,0 +1,46 @@
+# /etc/systemd/system/printserver-backup-collect.service
+# The root part of a backup, started by printserver-backup.service just before
+# it runs: copies the settings only root can read (/etc/cups, /etc/printserver)
+# into /run/printserver-backup, for the user printserver to read. Takes no
+# input, has no network and can't see /backup.
+[Unit]
+Description=Print server: collect the root-only settings for the backup
+After=printserver-firstboot.service
+
+[Service]
+Type=oneshot
+User=root
+Group=printserver
+ExecStart=/usr/local/sbin/printserver-backup collect
+TimeoutStartSec=2min
+RuntimeDirectory=printserver-backup
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+
+InaccessiblePaths=-/backup
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectProc=invisible
+PrivateDevices=yes

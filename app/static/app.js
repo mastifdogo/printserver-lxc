@@ -228,7 +228,7 @@ function renderServices(list) {
         catch (err) { say('error', err.message); }
         e.target.disabled = false;
       }}, 'Log'),
-      h('button', {type: 'button', onclick: (e) => act(e.target, () => api('/api/services/' + s.unit + '/restart', {}), 'Restarted ' + s.unit + '.')}, 'Restart')))))));
+      s.restart ? h('button', {type: 'button', onclick: (e) => act(e.target, () => api('/api/services/' + s.unit + '/restart', {}), 'Restarted ' + s.unit + '.')}, 'Restart') : null))))));
 }
 
 function renderTailscale(t) {
@@ -247,43 +247,8 @@ function renderOutside(o, conf) {
     h('p', {class: 'small muted'}, 'Set from the Proxmox host in ', h('span', {class: 'mono'}, conf), ', not here.'));
 }
 
-// --- Updates: the page asks, printserver-update (root) does --------------------
-function renderUpdate(u) {
-  const running = u.running;
-  const kind = running ? '' : u.state === 'error' ? 'error' : u.state === 'available' ? 'warn' : u.state === 'ok' ? 'ok' : '';
-  const text = running ? (u.state === 'running' && u.message ? u.message : 'Looking for a new release…')
-    : u.message || 'No update check has run yet.';
-  put($('update-notice'), [h('div', {class: 'notice ' + kind, role: 'status'}, text,
-    u.state === 'available' && !running ? ' Press "Check now" to install it.' : null)]);
-  $('update-installed').textContent = u.installed || 'unknown';
-  $('update-latest').textContent = u.latest || '–';
-  $('update-checked').textContent = u.checked_at ? new Date(u.checked_at).toLocaleString() : 'never';
-  $('update-run').disabled = running;
-  $('update-run').textContent = running ? 'Working…' : 'Check now';
-  $('update-auto').checked = !!u.auto;
-  $('token-state').textContent = u.token === 'pending' ? 'Handing the token to the updater…' : u.token === 'saved' ? 'A token is saved.' : 'No token is saved.';
-  $('token-clear').hidden = u.token !== 'saved';
-  if (running) waitForUpdate();
-}
-
-let waiting = null;
-// While the updater works, follow it; the admin page restarts when a new version is installed.
-function waitForUpdate() {
-  if (waiting) return;
-  const was = current && current.update.installed;
-  let tries = 0;
-  waiting = setInterval(async () => {
-    tries += 1;
-    try {
-      const s = await fetch('/api/state').then((r) => (r.ok ? r.json() : null));
-      if (!s) return;
-      if (s.update.installed !== was) { clearInterval(waiting); location.reload(); return; }
-      current = s;
-      if (!s.update.running || tries > 400) { clearInterval(waiting); waiting = null; renderUpdate(s.update); return; }
-      renderUpdate(s.update);
-    } catch (e) { /* the page is restarting */ }
-  }, 3000);
-}
+// --- Updates: run from the Proxmox host; the page only says which version this is ---
+function renderUpdate(u) { $('update-installed').textContent = u.installed || 'unknown'; }
 
 // --- Settings → Backups: the page saves and asks, printserver-backup (root) does ---
 let backupFilled = false;
@@ -468,16 +433,6 @@ $('find-scanners').addEventListener('click', async (e) => {
 });
 $('raven-preview').addEventListener('click', (e) => ravenScan(e.target, '/api/raven/preview', {}, 'Test scan done: see it below.'));
 $('rescan').addEventListener('click', (e) => act(e.target, () => api('/api/rescan', {}), 'Printing and scanning services restarted.'));
-$('update-run').addEventListener('click', (e) => act(e.target, () => api('/api/update/run', {}),
-  'Looking for a new release. If there is one it is installed, and this page reloads when it is done.'));
-$('token-form').addEventListener('submit', (e) => {
-  e.preventDefault();
-  act(e.submitter, async () => { await api('/api/update/token', {token: $('github-token').value}); $('github-token').value = ''; },
-    'Token saved. The updater checks for a new release with it.');
-});
-$('token-clear').addEventListener('click', (e) => act(e.target, () => api('/api/update/token', {clear: true}), 'Token removed.'));
-$('update-auto').addEventListener('change', (e) => act(null, () => api('/api/update/auto', {on: e.target.checked}),
-  e.target.checked ? 'New releases will be installed automatically, once a night.' : 'Automatic updates are off.'));
 for (const id of Object.values(BACKUP_FIELDS)) $(id).addEventListener('input', backupLabel);
 $('backup-form').addEventListener('submit', (e) => {
   e.preventDefault();

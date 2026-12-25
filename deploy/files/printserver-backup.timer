@@ -1,7 +1,7 @@
-# /etc/systemd/system/printserver-backup.timer: the nightly backup to the NFS
-# export, when one is set on the admin page.
+# /etc/systemd/system/printserver-backup.timer: the nightly backup, when there
+# is a backup folder or an NFS export.
 [Unit]
-Description=Print server: nightly backup to the NFS export
+Description=Print server: nightly backup to the NAS
 
 [Timer]
 OnCalendar=*-*-* 02:00
