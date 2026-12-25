@@ -1,4 +1,7 @@
 # /etc/systemd/system/printserver-admin.service
+# The admin page, as the user printserver (990:990), without root. CUPS lets
+# that user manage printers and jobs (cupsd.conf); the few things that need
+# root are asked for through printserver-restart@.path.
 [Unit]
 Description=Print server admin page (on 127.0.0.1:8080, behind Caddy's https)
 Requires=printserver-firstboot.service
@@ -6,11 +9,46 @@ After=printserver-firstboot.service network.target cups.service
 
 [Service]
 Type=simple
+User=printserver
+Group=printserver
+# To show the services' logs.
+SupplementaryGroups=systemd-journal
 # PRINTSERVER_ADDR=127.0.0.1:8080 and the certificate's names (printserver-tls).
 EnvironmentFile=-/etc/printserver/printserver.env
 ExecStart=/usr/local/sbin/printserver-admin serve
 Restart=on-failure
 RestartSec=5
+UMask=0077
+
+ReadWritePaths=/var/lib/printserver/admin /var/lib/printserver/raven /var/lib/printserver/calibration
+ReadWritePaths=/var/lib/printserver/actions /var/lib/printserver/backup-config -/backup
+# Only to test and list the older NFS export: a NAS expects connections from a
+# port below 1024. Goes when that goes.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# Netlink: the container's addresses.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectProc=invisible
+# Not PrivateDevices=: scanning a calibration sheet needs /dev/bus/usb.
 
 [Install]
 WantedBy=multi-user.target

@@ -21,6 +21,17 @@ Each backup is a folder named with its date and time, e.g.
 settings, the admin page's settings and the Raven Compact's calibration.
 Not the admin password: a restored server keeps its own.
 
+The backup is written by the container's user `printserver` (uid 990), not by
+root: nothing that runs as root writes to `/backup`.
+
+## Coming from v0.7.0 or older
+
+Those wrote the backups as the container's root, and the folder was passed in
+directly, so the NAS saw the container's user ids. After the update, run step 4
+once with the same folder: it replaces the mount point, and prints a `chown`
+for the older backups. `sh pve-template.sh update <ctid>` says so too if it
+is still needed. (`pct config <ctid> | grep mp=/backup` shows your folder.)
+
 ## What you need
 
 - A NAS that shares a folder over NFS (TrueNAS, Synology, QNAP, Unraid, a
@@ -103,7 +114,7 @@ container (vzdump), so the NAS isn't copied into itself.
 
 ```sh
 pct exec <ctid> -- findmnt /backup
-pct exec <ctid> -- runuser -u root -- sh -c 'touch /backup/.test && rm /backup/.test' && echo writable
+pct exec <ctid> -- runuser -u printserver -- sh -c 'touch /backup/.test && rm /backup/.test' && echo writable
 ```
 
 Then on the admin page: **Settings → Backups** now shows the backup folder

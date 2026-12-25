@@ -18,8 +18,8 @@
 # The CT template is NOT rebuilt for every release. It lives in one fixed
 # release, `lxc-template`, under a name that never changes
 # (debian-13-printserver_amd64.tar.zst), so its download link never changes,
-# and a container made from it installs the latest release on its first boot
-# (printserver-update). It is rebuilt when a release raises the middle (or
+# and "sh pve-template.sh update <ctid>" installs the latest release in a
+# container made from it. It is rebuilt when a release raises the middle (or
 # first) number, e.g. v0.2.1 -> v0.3.0, not for fixes or pre-releases. Tick
 # "Rebuild the LXC template" for a fix that changes the image itself (the
 # build script, its packages, the Debian release).
@@ -131,6 +131,7 @@ jobs:
         run: |
           sudo apt-get install -y -q --no-install-recommends python3-jwt python3-cryptography
           make test
+          sudo python3 -m unittest discover -s tests -p test_rootless.py
           make lint
 
       - name: Build the Raven Compact scanner backend
@@ -198,8 +199,8 @@ jobs:
 
       - name: Checksums
         run: |
-          cp deploy/host/pve-printserver-setup.sh dist/
-          cd dist && sha256sum "printserver-$VERSION.tar.gz" pve-printserver-setup.sh > SHA256SUMS && cat SHA256SUMS
+          cp deploy/host/pve-printserver-setup.sh deploy/pve-template.sh dist/
+          cd dist && sha256sum "printserver-$VERSION.tar.gz" pve-printserver-setup.sh pve-template.sh > SHA256SUMS && cat SHA256SUMS
 
       - name: Release notes
         run: |
@@ -209,15 +210,16 @@ jobs:
           ## Proxmox LXC template
 
           The container template is not rebuilt for every release: download it from
-          [the LXC template release]($tpl). A container made from it installs this
-          release (or whatever is newest) on its first boot, which needs it to reach
-          github.com. The steps are in the [README]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#readme).
+          [the LXC template release]($tpl). In a container made from it,
+          \`sh pve-template.sh update <ctid>\` on the Proxmox host installs this release
+          (or whatever is newest). The steps are in the [README]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#readme).
 
           ## A server that is already running
 
-          Its admin page (\`https://<address>/\`) → **Updates** → **Check now** installs
-          this release; with "Install new releases automatically" ticked it happens by
-          itself overnight. A container made from v0.0.0 has no admin page yet; inside
+          On the Proxmox host, with \`pve-template.sh\` from this release:
+          \`sh pve-template.sh update <ctid>\`. (On v0.7.0 and older, **Updates** →
+          **Check now** on the admin page does the same, and with "Install new releases
+          automatically" ticked it happens by itself overnight.) A container made from v0.0.0 has no admin page yet; inside
           it (\`pct enter <ctid>\`), once:
 
           \`\`\`sh
@@ -230,7 +232,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=("dist/printserver-$VERSION.tar.gz" dist/pve-printserver-setup.sh dist/SHA256SUMS)
+          assets=("dist/printserver-$VERSION.tar.gz" dist/pve-printserver-setup.sh dist/pve-template.sh dist/SHA256SUMS)
           if gh release view "$VERSION" >/dev/null 2>&1; then
             # A re-run: replace the assets, keep the release.
             gh release upload "$VERSION" "${assets[@]}" --clobber
@@ -256,9 +258,9 @@ jobs:
           ## Proxmox LXC template (Debian 13)
 
           This file keeps the same name and URL from one release to the next. It was last
-          built with the print server $VERSION on $(date -u +%Y-%m-%d); a container made from
-          it installs the latest release on its first boot (watch it on the admin page's
-          **Updates** page).
+          built with the print server $VERSION on $(date -u +%Y-%m-%d); once a
+          container made from it runs, \`sh pve-template.sh update <ctid>\` on the Proxmox host
+          installs the latest release.
 
           On the Proxmox host (the node's shell, as root):
 
@@ -274,7 +276,7 @@ jobs:
           Create an unprivileged container from it with **nesting** on, run
           \`sh /root/pve-printserver-setup.sh <ctid>\` on the host, start the container and
           open \`https://<container-ip>/\`. Sign in with the password in
-          \`/root/printserver-admin-password\` (\`pct exec <ctid> -- cat /root/printserver-admin-password\`);
+          \`/var/lib/printserver/admin/initial-password\` (\`pct exec <ctid> -- cat /var/lib/printserver/admin/initial-password\`);
           you are then asked to choose your own. The steps are in the
           [README]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#readme).
           NOTES

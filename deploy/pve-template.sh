@@ -7,6 +7,7 @@
 #   pct create <ctid> local:vztmpl/debian-13-myapp_amd64.tar.zst ...
 #   sh pve-template.sh token <ctid>     # the token, into the container
 #   pct start <ctid>
+#   sh pve-template.sh update <ctid>  # install the newest release, now and later
 #   sh pve-template.sh backup <ctid> <host-folder>   # a NAS folder for backups, at /backup
 #   sh pve-template.sh share <ctid> <host-folder> <path>   # a NAS folder at any other path
 #
@@ -29,11 +30,11 @@ FILE=debian-13-${APP}_amd64.tar.zst
 CACHE=${CACHE:-/var/lib/vz/template/cache}
 API=https://api.github.com
 
-BACKUP_UID=0                            # the user the app writes to the NAS folder as, inside the container
-APP_USER=root
+BACKUP_UID=990                          # the user the app writes to the NAS folder as, inside the container
+APP_USER=printserver
 
 die() { echo "pve-template: $*" >&2; exit 1; }
-usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 token() {
 	t=${GITHUB_TOKEN:-}
@@ -98,7 +99,7 @@ give_token() {
 	token
 	if pct status "$ctid" | grep -q running; then
 		printf '%s\n' "$TOKEN" | pct exec "$ctid" -- sh -c "umask 077 && mkdir -p /etc/$APP && cat >/etc/$APP/github-token.tmp && mv /etc/$APP/github-token.tmp /etc/$APP/github-token"
-		echo "Saved the token in container $ctid. Its Updates page's Check now uses it."
+		echo "Saved the token in container $ctid. The next update uses it: sh $0 update $ctid"
 		return
 	fi
 	# Stopped (just created): write into its root filesystem, owned by the
@@ -118,7 +119,7 @@ give_token() {
 	) || rc=$?
 	pct unmount "$ctid" >/dev/null || true
 	[ "$rc" = 0 ] || die "could not write the token into container $ctid"
-	echo "Saved the token in container $ctid. Start it: first boot installs the newest release with it."
+	echo "Saved the token in container $ctid. Start it, then: sh $0 update $ctid"
 }
 
 # A folder on the NAS, passed into the container read-write at <path>: /backup
@@ -263,11 +264,32 @@ add_backup() {
 	echo "and press Back up now in the app."
 }
 
+# Installs the newest release in the container. This is the only way it is
+# updated: nothing inside the container can start an update.
+update() {
+	ctid=${1:-}
+	echo "$ctid" | grep -Eqx '[0-9]{3,9}' || die "usage: $0 update <ctid>"
+	pct config "$ctid" >/dev/null 2>&1 || die "there is no container $ctid"
+	pct status "$ctid" | grep -q running || die "container $ctid is not running: pct start $ctid"
+	pct exec "$ctid" -- "/usr/local/sbin/$APP-update" install || die "the update did not go through (see above)"
+	# A backup folder passed in directly still sends the container's uid to the NAS.
+	dir=$(pct config "$ctid" | sed -n 's/^mp[0-9]*: \([^,]*\),\(.*,\)\{0,1\}mp=\/backup\(,.*\)\{0,1\}$/\1/p' | head -n1)
+	case $dir in
+	'' | "$SHARES"/*) ;;
+	*)
+		echo "The backup folder is passed in the old way: the NAS sees the container's uid, and"
+		echo "backups may be refused. Once, on this host:"
+		echo "  sh $0 backup $ctid $dir && pct reboot $ctid"
+		;;
+	esac
+}
+
 [ "$(id -u)" = 0 ] || die "run this as root on the Proxmox host"
 case ${1:-} in
 download) download ;;
 token) shift; give_token "$@" ;;
 backup) shift; add_backup "$@" ;;
 share) shift; add_share "$@" ;;
+update) shift; update "$@" ;;
 *) usage ;;
 esac

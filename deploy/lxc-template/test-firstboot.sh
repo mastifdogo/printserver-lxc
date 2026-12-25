@@ -32,18 +32,19 @@ chroot "$rootfs" /usr/local/sbin/printserver-firstboot
 chroot "$rootfs" /usr/local/sbin/printserver-firstboot | grep -q 'already provisioned'
 chroot "$rootfs" sh -euc '
 	id admin | grep -q lpadmin
-	[ "$(stat -c %a /root/printserver-admin-password)" = 600 ]
-	[ "$(stat -c %a /etc/printserver/admin.hash)" = 600 ]
-	[ -e /etc/printserver/must-change-password ]
+	own=/var/lib/printserver/admin
+	[ "$(stat -c "%a %u:%g" $own)" = "700 990:990" ]
+	for f in initial-password admin.hash must-change-password; do [ "$(stat -c "%a %u:%g" $own/$f)" = "600 990:990" ]; done
+	[ ! -e /root/printserver-admin-password ] && [ ! -e /etc/printserver/admin.hash ]
 	[ -s /etc/ssh/ssh_host_ed25519_key ]
-	grep -q "Admin page: https" /etc/motd && grep -q "/root/printserver-admin-password" /etc/motd
+	grep -q "Admin page: https" /etc/motd && grep -q "$own/initial-password" /etc/motd
 	grep -q "https://\\\\4/" /etc/issue
-	[ -e /var/lib/printserver/update-config/run-now ]   # first boot asks for the newest release
+	! ls /etc/systemd/system/printserver-update* 2>/dev/null   # nothing in here can start an update
 	[ "$(cat /etc/printserver/update-repo)" = mastifdogo/printserver-lxc ]
 	cupsd -t
 	! ldd /usr/local/bin/airsaned | grep "not found"
 	grep -q "= all" /etc/ipp-usb/ipp-usb.conf
-	for u in printserver-firstboot printserver-admin printserver-update.timer printserver-update.path printserver-backup.timer printserver-backup.path cups avahi-daemon airsaned ipp-usb-standalone tailscaled ssh; do
+	for u in printserver-firstboot printserver-admin printserver-restart@cups.path printserver-restart@avahi-daemon.path printserver-restart@airsaned.path printserver-restart@ipp-usb-standalone.path printserver-backup.timer printserver-backup.path cups avahi-daemon airsaned ipp-usb-standalone tailscaled ssh; do
 		printf "%s: " "$u"; systemctl is-enabled "$u"
 	done
 	! systemctl is-enabled printserver-update-check.timer 2>/dev/null
@@ -60,7 +61,6 @@ if [ "$drivers" = --drivers ]; then
 		SANE_CONFIG_DIR=/usr/local/share/printserver/raven-sane.d scanimage -L
 	'
 fi
-rm -f "$rootfs/var/lib/printserver/update-config/run-now"
 
 # HTTPS as a container has it: first boot made this container's certificate
 # authority and Caddy's configuration (and none of it was in the image).
@@ -76,7 +76,7 @@ chroot "$rootfs" sh -euc '
 name=$(chroot "$rootfs" printserver-tls names | head -n1)
 # The admin page behind Caddy, as the units start them (Caddy as root here: an
 # unpacked image has no systemd to give the caddy user its port capability).
-chroot "$rootfs" env PRINTSERVER_ADDR=127.0.0.1:8080 /usr/local/sbin/printserver-admin serve &
+chroot "$rootfs" setpriv --reuid=990 --regid=990 --clear-groups --no-new-privs env HOME=/var/lib/printserver/admin PRINTSERVER_ADDR=127.0.0.1:8080 /usr/local/sbin/printserver-admin serve &
 admin_pid=$!
 chroot "$rootfs" env HOME=/var/lib/caddy caddy run --config /etc/caddy/printserver/Caddyfile >/dev/null 2>&1 &
 caddy_pid=$!
@@ -90,7 +90,8 @@ for _ in $(seq 1 30); do curl -sf -o /dev/null "$base/health" && break; sleep 1;
 curl -sf "http://$name/ca.crt" | cmp - "$rootfs/tmp/root.crt"
 curl -sfI "$base/" | grep -qi '^strict-transport-security: max-age='
 jar=$(mktemp)
-pw=$(cat "$rootfs/root/printserver-admin-password")
+pw=$(cat "$rootfs/var/lib/printserver/admin/initial-password")
+cups_login=$(grep "^admin:" "$rootfs/etc/shadow")
 code() { curl -s -o /dev/null -w "%{http_code}" "$@"; }
 post() { curl -s -b "$jar" -c "$jar" -H "Content-Type: application/json" "$@"; }
 curl -sf $base/health | grep -q "\"version\": \"$version\""
@@ -102,16 +103,23 @@ for f in app.js app.css theme.js shell.js printserver.css; do curl -sf -o /dev/n
 post -f -d "{\"password\":\"$pw\"}" $base/api/login | grep -q '"must_change": true'
 grep -q "ps_session" "$jar" && grep "ps_session" "$jar" | awk '{ exit !($4 == "TRUE") }'   # a Secure cookie, over Caddy's https
 [ "$(code -b "$jar" $base/api/state)" = 403 ]
-# 4 characters are enough, for CUPS's login (chpasswd) too: the page answers 400 if that failed.
+# 4 characters are enough. CUPS's own login (user admin) is not the page's to change.
 post -f -d "{\"current\":\"$pw\",\"new\":\"abcd\"}" $base/api/password >/dev/null
-[ ! -e "$rootfs/etc/printserver/must-change-password" ]
-[ ! -e "$rootfs/root/printserver-admin-password" ]
+[ ! -e "$rootfs/var/lib/printserver/admin/must-change-password" ]
+[ ! -e "$rootfs/var/lib/printserver/admin/initial-password" ]
+[ "$(grep "^admin:" "$rootfs/etc/shadow")" = "$cups_login" ]
 curl -sf -b "$jar" $base/api/state | tee "$rootfs/tmp/state.json" | python3 -m json.tool >/dev/null
 python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s["update"]["installed"]==sys.argv[2] and s["password_file"] is False, s' \
 	"$rootfs/tmp/state.json" "$version"
-# "Check now" only asks: it writes the request file the .path unit watches.
-post -f -d '{}' $base/api/update/run >/dev/null
-[ -e "$rootfs/var/lib/printserver/update-config/run-now" ]
-post -f -d '{"on": true}' $base/api/update/auto >/dev/null
-[ "$(cat "$rootfs/var/lib/printserver/update-config/auto")" = on ]
+# The page can't start an update; it only creates the empty requests systemd acts on.
+[ "$(post -o /dev/null -w "%{http_code}" -d '{}' $base/api/update/run)" = 400 ]
+post -o /dev/null -d '{}' $base/api/services/cups/restart &
+asked=$!
+for _ in $(seq 1 50); do [ -e "$rootfs/var/lib/printserver/actions/restart-cups" ] && break; sleep 0.1; done
+[ "$(stat -c %s "$rootfs/var/lib/printserver/actions/restart-cups")" = 0 ]
+wait "$asked"
+[ "$(post -o /dev/null -w "%{http_code}" -d '{}' $base/api/services/ssh/restart)" = 400 ]
+# From the Proxmox host, reset-password sets both passwords again.
+chroot "$rootfs" printserver-admin reset-password | grep -q "New admin password"
+[ "$(grep "^admin:" "$rootfs/etc/shadow")" != "$cups_login" ]
 echo "first boot and the admin page work in $tpl"

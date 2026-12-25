@@ -15,8 +15,8 @@ into the Proxmox host into a network one:
   Linux does not support by itself, works over USB and is shared like any
   other scanner. The admin page calibrates its brightness and colours.
 - **Admin page**: one password-protected page for all printers and
-  scanners, the server's services and its updates, which it installs from
-  GitHub by itself if you let it.
+  scanners, the server's services and its backups. It runs without root
+  ([what does run as root](#what-runs-as-root)).
 - **Tailscale** is installed. After `tailscale up` the same server is
   reachable from your tailnet.
 
@@ -30,7 +30,7 @@ into the Proxmox host into a network one:
    **fine-grained** token, *Only select repositories* →
    `mastifdogo/printserver-lxc`, *Repository permissions* → **Contents:
    Read-only**, nothing else. The same token goes into the container
-   afterwards, so it can update itself. In the Proxmox node's shell:
+   afterwards, for its updates. In the Proxmox node's shell:
 
    ```sh
    read -rs GITHUB_TOKEN && export GITHUB_TOKEN     # paste the token, then Enter
@@ -46,8 +46,8 @@ into the Proxmox host into a network one:
    repository is still public, `wget` of
    `https://github.com/mastifdogo/printserver-lxc/releases/download/lxc-template/debian-13-printserver_amd64.tar.zst`
    and of `.../pve-printserver-setup.sh` works too.) The template isn't
-   rebuilt for every release: a new container installs the newest release
-   by itself on its first start (it needs to reach github.com for that; see
+   rebuilt for every release: step 3 installs the newest
+   release in the new container (it needs to reach github.com for that; see
    [Updates](#updates)).
 
 2. **Create the container.** Create CT → the template → **Unprivileged:
@@ -69,12 +69,12 @@ into the Proxmox host into a network one:
    sh /root/pve-printserver-setup.sh <ctid>
    sh /root/pve-template.sh token <ctid>     # the GitHub token, for its updates
    pct start <ctid>
+   sh /root/pve-template.sh update <ctid>    # the newest release; the template may be older
    ```
 
    `pve-template.sh token` writes `/etc/printserver/github-token` inside the
-   container (root-only), so its first start can install the newest release
-   from the private repository. Without it the container still starts, and
-   Settings → Updates says to save a token there.
+   container (root-only), for updates from the private repository. A public
+   one needs none.
 
    The script adds four lines to `/etc/pve/lxc/<ctid>.conf` (the host's USB
    devices and `/dev/net/tun`) and a udev rule on the host that lets the
@@ -97,7 +97,7 @@ into the Proxmox host into a network one:
    first password was generated for this container:
 
    ```sh
-   pct exec <ctid> -- cat /root/printserver-admin-password
+   pct exec <ctid> -- cat /var/lib/printserver/admin/initial-password
    ```
 
    Sign in with it, and the page asks you to choose your own (4 characters
@@ -135,15 +135,25 @@ window's title bar. Settings is a row of tabs:
 | Scanners | Lists the scanners and the address to enter in Ledger (or any AirScan app) for each; opens AirSane's scan page (port 8090). |
 | Raven Compact | Appears when that scanner is connected: test scan and calibration. |
 | USB devices | What the host passes in, and whether the container may use each device. "Rescan devices" after plugging something in. |
-| Services | State, last log lines and a restart button for each. |
+| Services | State and last log lines of each, and a restart button for the printing and scanning ones. |
 | Tailscale | Whether the server is on your tailnet, and its address there. |
-| Settings → Account | Changes the password of this page and of CUPS's own pages (user `admin`, port 631), which still work for anything this page doesn't cover. |
+| Settings → Account | Changes this page's password. CUPS's own pages (user `admin`, port 631), for anything this page doesn't cover, [have their own](#two-passwords). |
 | Settings → Appearance | Light or dark look (also the sidebar's Theme button). |
 | Settings → Backups | Backups to the NAS: the backup folder, or an NFS export ([Backups](#backups)). |
-| Settings → Updates | The installed version, the newest release, "Check now" and automatic updates (the sidebar's Updates link opens it). |
+| Settings → Updates | The installed version, and how to [update](#updates) from the Proxmox host (the sidebar's Updates link opens it). |
 
-Lost the password: `pct exec <ctid> -- printserver-admin reset-password`
-prints a new one; signing in with it asks you to choose your own again.
+### Two passwords
+
+The admin page has its own password, and so do CUPS's own pages (port 631,
+user `admin`). At first both are the generated one. Changing the page's
+password on the page changes only that one: setting CUPS's takes root, which the
+page doesn't have. This makes a new one, for both, and prints it:
+
+```sh
+pct exec <ctid> -- printserver-admin reset-password
+```
+
+Signing in on the page with it asks you to choose your own again.
 
 ## HTTPS
 
@@ -231,40 +241,68 @@ format nobody has documented.
 
 ## Updates
 
-Updates come from this repository's GitHub releases, and only when you let
-them:
+Updates come from this repository's GitHub releases, and only when you
+install one, from the Proxmox host:
 
-- **Check now** on the Updates page looks for a newer release and, if there
-  is one, installs it. The page follows it and reloads when it is done.
-- **Install new releases automatically, once a night**: off until you tick
-  it. When it is on, the server installs a new release overnight by itself.
-- With automatic updates off, the server still looks once a day and the
-  Updates page says when a newer release exists.
-- A new container installs the newest release on its first start, so a
-  template built months ago is up to date within minutes.
+```sh
+sh pve-template.sh update <ctid>
+```
 
-By hand: `pct exec <ctid> -- printserver-update install`.
+It installs the newest release, or says the container is up to date, and
+then checks that the backups on the NAS are still usable. Run it once for a new
+container too: the template may be months old. Nothing inside the container
+can start an update: the admin page has no button for it, and there is no
+timer. The page shows the installed version (Settings → Updates).
+`pct exec <ctid> -- printserver-update check` only looks.
 
-**A private repository** needs a read-only GitHub token: under Settings →
-Updates → **GitHub token**, save a fine-grained token with **Contents:
-Read-only** on this repository only. The page hands it to the updater, which
-keeps it in `/etc/printserver/github-token` (root, 0600), finds and downloads
-releases through GitHub's API with it (the token goes to `api.github.com`
-only), and checks for a new release straight away. **Remove** forgets it.
-When it expires the Updates page says GitHub refused it: save a new one.
+(Get `pve-template.sh` again from this release, as under [Install](#install),
+if yours has no `update`.)
+
+**A private repository** needs a read-only GitHub token: a fine-grained one
+with **Contents: Read-only** on this repository only.
+`sh pve-template.sh token <ctid>` saves it in `/etc/printserver/github-token`
+(root, 0600), where only the updater reads it, and it is sent to
+`api.github.com` only. When it expires the update says GitHub refused it: save
+a new one the same way.
 
 An update replaces the admin page, the scripts, the service files and the
 scanner drivers (the Raven Compact driver, AirSane). Before it does, it backs
-up `/etc/cups` and `/etc/printserver` into
-`/var/cache/printserver-update/backup-before-<version>.tar.gz` and keeps a
-copy of the installed programs; if the new admin page doesn't start, the copy
-is put back and the Updates page says why. It does not touch your printers,
-and it does not update Debian's packages (CUPS, Tailscale): for those,
-`apt update && apt upgrade` in the container. Its log:
-`journalctl -u printserver-update`.
+up `/etc/cups`, `/etc/printserver` and the admin page's files into
+`/var/cache/printserver-update/backup-before-<version>.tar.gz` (and to the NAS,
+if backups are set up) and keeps a copy of the installed programs; if the new
+admin page doesn't start, the copy is put back and the update says so. It does
+not touch your printers, and it does not update Debian's packages (CUPS,
+Tailscale): for those, `apt update && apt upgrade` in the container.
 
 A container made from v0.0.0 has no admin page or updater; the release
 notes have the one command that adds them.
+
+### The update that takes root away from the admin page
+
+Up to v0.7.0 the admin page and the backup ran as root. The first release
+after it moves them to their own user, `printserver` (990:990), by itself:
+
+- It makes the user and moves the password, API tokens and backup settings to
+  `/var/lib/printserver/admin`. Printers, password, tokens and outside sign-in
+  stay as they are. It is safe to run twice.
+- v0.7.0 can install it, with its **Check now** button or
+  `sh pve-template.sh update <ctid>` from this release. **If automatic updates
+  are on in v0.7.0, it installs itself the next night**: switch them off first if you
+  want to choose the moment.
+- The old files stay where they were until the next update, so that the old
+  version works if it has to be put back.
+- It stops before changing anything if the container already uses the id 990
+  for something else.
+- If the new admin page doesn't start, v0.7.0 is put back. Its **Check now**
+  button then does nothing until the container restarts; the host command works
+  right away.
+- **Backups on the NAS**: pass the folder in again once, after the update
+  (`pve-template.sh update` says so and prints the command):
+  `sh pve-template.sh backup <ctid> <the NAS folder>` on the Proxmox host, then
+  `pct reboot <ctid>`. The NAS then sees only the Proxmox host. See
+  [docs/backup-folder.md](docs/backup-folder.md).
+- The admin page's password and the one of CUPS's own pages are separate from
+  then on ([Two passwords](#two-passwords)).
 
 ## Backups
 
@@ -292,24 +330,34 @@ ones than the days to keep are removed.
 
 - What is in it: `/etc/cups` (the printers, their drivers/PPDs,
   `cupsd.conf`), `/etc/printserver` and the Raven Compact's calibration
-  (`/etc/sane.d/raven-compact-*.txt`). Not in it: the admin password's hash
+  (`/etc/sane.d/raven-compact-*.txt`), and the admin page's API tokens. Not in it: the admin password's hash
   and CUPS's TLS key, which belong to one container. A restored server keeps
   its own password.
 - Nothing is mounted: the server speaks NFSv4.2 itself (TCP 2049), from a
   reserved port, so it works in an unprivileged container and the NAS can
   leave **Allow non-root mount** off. NFS has no password: limit the export
   to this container's address, and give it a **Mapall** user of its own.
-- The page only saves the settings (`/etc/printserver/backup.json`) and asks
-  (`/var/lib/printserver/backup-config/run-now`); the backup itself is
-  `printserver-backup.service`, a root oneshot started by
-  `printserver-backup.path` and `printserver-backup.timer`. Its log:
-  `journalctl -u printserver-backup`. By hand: `printserver-backup now`.
+- The page only saves the settings (`/var/lib/printserver/admin/backup.json`)
+  and asks (`/var/lib/printserver/backup-config/run-now`); the backup itself is
+  `printserver-backup.service`, started by `printserver-backup.path` and
+  `printserver-backup.timer`. It runs as the user `printserver` (990:990) and
+  writes the files; `printserver-backup-collect.service` first gathers what only
+  root can read. Its log: `journalctl -u printserver-backup`. By hand:
+  `pct exec <ctid> -- printserver-backup now`.
 
-**Restoring:** press **Download** beside a backup, copy the file into the
-container (on the Proxmox host:
-`pct push <ctid> printserver-….tar.gz /root/backup.tar.gz`), then in the
-container `printserver-backup restore /root/backup.tar.gz`. It puts back only
-the files listed above and restarts CUPS and the scanners.
+**Restoring:** press **Download** beside a backup, then on the Proxmox host:
+
+```sh
+pct push <ctid> printserver-….tar.gz /root/backup.tar.gz
+pct exec <ctid> -- printserver-backup restore /root/backup.tar.gz
+```
+
+It doesn't trust the file: it puts back the printers, their PPDs,
+`cupsd.conf`, outside access, the API tokens and the calibration, and names
+what it left alone (such as `cups-files.conf` and `update-repo`, which decide
+what root runs, and the names on the certificate: `printserver-tls add-name`).
+A file with a link, a device or a path outside the setup is refused whole.
+Then it restarts CUPS and the scanners.
 
 ## Tailscale
 
@@ -360,7 +408,7 @@ AUDIENCE=<oauth2-proxy's client ID in Pocket ID>
 GROUP=printserver                         # Pocket ID group allowed in
 # JWKS_URL=...  only if Pocket ID's jwks_uri isn't ISSUER/.well-known/jwks.json
 CONF
-pct exec <ctid> -- sh -c 'install -m 0600 -o root -g root /dev/stdin /etc/printserver/outside-auth.conf && systemctl restart printserver-admin' < outside-auth.conf
+pct exec <ctid> -- sh -c 'install -m 0640 -o root -g printserver /dev/stdin /etc/printserver/outside-auth.conf && systemctl restart printserver-admin' < outside-auth.conf
 ```
 
 The Tailscale page shows "Outside access: checked through Pocket ID" with the gateway
@@ -391,7 +439,7 @@ services and their logs, and the backups. Connect it from the Proxmox host:
 sh pve-template.sh connect <mcp-ctid> <printserver-ctid> printserver-admin
 ```
 
-That runs `printserver-admin mcp-connection` in this container (as root). It
+That runs `printserver-admin mcp-connection` in this container. It
 makes the API token `mcp-server` and prints the connection file (format
 `mcp-connection/1`: the first address on the certificate, from
 `printserver-tls url`, the token, this container's root certificate and the
@@ -401,7 +449,7 @@ Pass `--url https://<name>` if the MCP server reaches it by another name.
 The token (`Authorization: Bearer pst_...`) reads only `/api/me`,
 `/api/state`, `/api/scanners`, `/api/logs` and `/api/backup/list`; anything
 else, and every change, is refused. Only a hash of it is kept, in
-`/etc/printserver/api-tokens.json` (root only).
+`/var/lib/printserver/admin/api-tokens.json` (the admin page only).
 
 ## When something doesn't show up
 
@@ -417,7 +465,9 @@ The admin page's "USB devices" and "Services" sections first, or
 | A service isn't `active` | `pct exec <ctid> -- journalctl -u <service> -n 50`. A `226/NAMESPACE` error means nesting is off (step 2). |
 | The container won't start: "Failed to run autodev hooks" | It has a Proxmox Device Passthrough entry for the same USB device. Remove it (`pct set <ctid> --delete dev0`); the setup script passes every USB device in already. |
 | Console goes back to `login:` | The root password is the one typed in Create CT; `pct enter <ctid>` then `passwd` sets one. (The admin page's password is a different one: see step 5.) |
-| The Updates page says an update failed | It says why; the version before is still running. `journalctl -u printserver-update -n 50` has the details. A new container needs to reach github.com. |
+| An update failed | It says why; the version before is still running. `pct exec <ctid> -- journalctl -u printserver-admin -n 50` has more. The container needs to reach github.com. |
+| The admin page doesn't start: "Permission denied" for `outside-auth.conf` | The file was written for root only: `pct exec <ctid> -- sh -c 'chgrp printserver /etc/printserver/outside-auth.conf && chmod 0640 /etc/printserver/outside-auth.conf && systemctl restart printserver-admin'`. |
+| The page can't add or change printers after an update | `cupsd.conf` was changed by hand in a way the update couldn't add the page's user to. Compare it with `/etc/cups/cupsd.conf.printserver-new`. |
 
 ## Building it yourself
 
@@ -455,7 +505,39 @@ The container holds nothing worth backing up except the printer setup, which
 admin password are made by each container at its first boot.
 
 The admin page (`app/`) is Python's standard library and plain JavaScript,
-with nothing to install or build. It runs as root inside the container,
-because adding printers, restarting services and installing updates need
-that; it is meant for a home or office network and a tailnet, not the
-open internet.
+with nothing to install or build. It is meant for a home or office network and
+a tailnet, not the open internet.
+
+## What runs as root
+
+The admin page and the backup run as the user `printserver` (990:990). CUPS
+lets that user manage printers and jobs (`cupsd.conf`), not change CUPS's own
+settings. The page reads `/etc/printserver/outside-auth.conf` and can't write it.
+
+This still runs as root in the container, and why:
+
+| What | Why |
+|---|---|
+| `printserver-restart@.service` | "Restart" and "Rescan devices". The page creates an empty file with a fixed name, and systemd restarts that one service: CUPS, Avahi, AirSane or ipp-usb, nothing else. It has no capabilities and never reads the file. |
+| `printserver-backup-collect.service` | Copies `/etc/cups` and `/etc/printserver`, which only root can read, for the backup. It takes no input and can't see `/backup` or the network. |
+| `printserver-update`, `printserver-backup restore`, `printserver-admin reset-password`, `printserver-tls` | Only when you run them from the Proxmox host. They give root up before they touch the page's files. |
+| `printserver-tls sync` | Before Caddy starts: adds a new address of the container to the certificate. |
+| `printserver-firstboot` | Once per container: host keys, the CUPS login, the certificate authority. |
+| CUPS (`cupsd`), Tailscale, `sshd` | Debian's and Tailscale's own services. CUPS runs its filters and most of its backends as `lp`. |
+| `ipp-usb-standalone` | As Debian runs it: it opens USB devices and keeps its state in root's folders. |
+
+Caddy, Avahi and AirSane run as users of their own. `systemd-analyze security`
+(lower is better), v0.7.0 and now:
+
+| Unit | Before | After |
+|---|---|---|
+| `printserver-admin.service` | 9.4 | 1.8 |
+| `printserver-backup.service` | 9.4 | 1.5 |
+| `printserver-backup-collect.service` | – | 0.9 |
+| `printserver-restart@.service` | – | 0.9 |
+| `ipp-usb-standalone.service` | 9.4 | 6.2 |
+| `printserver-update.service` | 9.4 | removed |
+
+The page and the backup keep one capability, opening a port below 1024,
+because a NAS expects that of the older NFS export. It goes when the export's
+code goes.

@@ -29,7 +29,7 @@ line "Scanners (scanimage -L)"
 scanimage -L 2>/dev/null || echo "  none"
 
 line "Version"
-echo "  $(cat /usr/local/share/printserver/version 2>/dev/null || echo unknown)   (newer release: printserver-update check)"
+echo "  $(cat /usr/local/share/printserver/version 2>/dev/null || echo unknown)   (newer release: printserver-update check, as root)"
 
 line "Addresses"
 echo "  LAN:      $(hostname -I 2>/dev/null)"

@@ -29,6 +29,8 @@ jobs:
       # What the container has for outside access through the VPS (outside_auth.py).
       - run: sudo apt-get install -y -q --no-install-recommends python3-jwt python3-cryptography
       - run: make test
+      # pve-template.sh runs as root on the Proxmox host; its tests need that too.
+      - run: sudo python3 -m unittest discover -s tests -p test_rootless.py
       - run: make lint
 
   template:
