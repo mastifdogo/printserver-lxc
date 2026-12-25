@@ -8,6 +8,7 @@
 #   sh pve-template.sh token <ctid>     # the token, into the container
 #   pct start <ctid>
 #   sh pve-template.sh backup <ctid> <host-folder>   # a NAS folder for backups, at /backup
+#   sh pve-template.sh share <ctid> <host-folder> <path>   # a NAS folder at any other path
 #
 # The token is read from GITHUB_TOKEN, or asked for (not shown as it is typed).
 # Use a fine-grained token with read-only access to Contents of this one
@@ -28,11 +29,11 @@ FILE=debian-13-${APP}_amd64.tar.zst
 CACHE=${CACHE:-/var/lib/vz/template/cache}
 API=https://api.github.com
 
-BACKUP_UID=0                            # the user backups are written as, inside the container
+BACKUP_UID=0                            # the user the app writes to the NAS folder as, inside the container
 APP_USER=root
 
 die() { echo "pve-template: $*" >&2; exit 1; }
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 token() {
 	t=${GITHUB_TOKEN:-}
@@ -120,56 +121,146 @@ give_token() {
 	echo "Saved the token in container $ctid. Start it: first boot installs the newest release with it."
 }
 
-# The backup folder: a folder on the NAS (usually inside an NFS share the
-# Proxmox host mounts under Datacenter -> Storage -> Add -> NFS, at
-# /mnt/pve/<storage id>) passed into the container read-write at /backup.
-# The app writes its backups there as ordinary files: the container needs no
-# NFS of its own and no special rights. See the README, "Backups".
-add_backup() {
+# A folder on the NAS, passed into the container read-write at <path>: /backup
+# for backups, or any other (DMS's documents at /data). The folder is usually
+# inside an NFS share the Proxmox host mounts under Datacenter -> Storage ->
+# Add -> NFS, at /mnt/pve/<storage id>.
+#
+# The container's uids never reach the NAS. Between the share and the container
+# sits a bindfs mount on this host (a systemd service, nas-share-<ctid>-<name>):
+# inside the container everything in the folder belongs to the app's user, and
+# on the NAS everything is written by this host's root, whoever wrote it. So
+# the NAS needs to let one user in, Proxmox, and a process that got out of the
+# container (uid 100000 and up here) has no rights on the share. Proxmox's own
+# idmap= mount option would do the same, but the kernel doesn't support it on NFS.
+SHARES=/run/nas-share
+UNITS=/etc/systemd/system
+
+add_share() {
 	ctid=${1:-}
 	dir=${2:-}
-	echo "$ctid" | grep -Eqx '[0-9]{3,9}' && [ -n "$dir" ] || die "usage: $0 backup <ctid> <host-folder>"
+	at=${3:-}
+	echo "$ctid" | grep -Eqx '[0-9]{3,9}' && [ -n "$dir" ] && [ -n "$at" ] || die "usage: $0 backup <ctid> <host-folder>   or   $0 share <ctid> <host-folder> <path in the container>"
+	printf '%s' "$at" | grep -Eqx '(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+' || die "$at is not a usable path in the container"
 	pct config "$ctid" >/dev/null 2>&1 || die "there is no container $ctid"
-	[ -d "$dir" ] || die "$dir is not a folder on this host (add the NFS share under Datacenter -> Storage first; it appears in /mnt/pve/<id>; then make a folder in it: mkdir -p /mnt/pve/<id>/backups/$APP)"
+	[ -d "$dir" ] || die "$dir is not a folder on this host (add the NFS share under Datacenter -> Storage first; it appears in /mnt/pve/<id>; then make a folder in it: mkdir -p /mnt/pve/<id>/$APP)"
 	dir=$(cd "$dir" && pwd -P)
-	case $dir in /mnt/pve/*/backups/* | /mnt/*) ;; *) echo "Note: $dir is not under /mnt; make sure it is on the NAS, not this host's own disk." >&2 ;; esac
+	printf '%s' "$dir" | grep -Eqx '(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+' || die "$dir: use a folder whose path has only letters, digits, _ . and -"
+	case $dir/ in "$SHARES"/*) die "$dir is already a passed-in folder; give the folder on the NAS itself" ;; esac
+	case $dir in /mnt/*) ;; *) echo "Note: $dir is not under /mnt; make sure it is on the NAS, not this host's own disk." >&2 ;; esac
 	fs=$(stat -f -c %T "$dir" 2>/dev/null || echo unknown)
-	[ "$fs" = nfs ] || echo "Note: $dir is on a $fs filesystem, not NFS. Backups belong on the NAS, away from this host's disks." >&2
+	[ "$fs" = nfs ] || echo "Note: $dir is on a $fs filesystem, not NFS. It belongs on the NAS, away from this host's disks." >&2
+	top=$(findmnt -n -o TARGET -T "$dir" | tail -n 1)
+	[ "$dir" != "$top" ] || die "$dir is the whole share; make a folder in it for this container: mkdir $dir/$APP"
+
 	cfg=$(pct config "$ctid")
-	have=$(printf '%s\n' "$cfg" | grep -E '^mp[0-9]+: .*mp=/backup(,|$)' || true)
-	[ -z "$have" ] || die "container $ctid already has a backup folder ($have). To change it: pct set $ctid -delete ${have%%:*}, then run this again"
-	n=0
-	while printf '%s\n' "$cfg" | grep -q "^mp$n:"; do n=$((n + 1)); done
-	[ "$n" -le 255 ] || die "container $ctid has no free mount point"
-	# Can the app's user (BACKUP_UID inside the container, +100000 on the host
-	# for an unprivileged container) write there?
-	host_uid=$BACKUP_UID
-	pct config "$ctid" | grep -q '^unprivileged: 1' && host_uid=$((100000 + BACKUP_UID))
-	probe="$dir/.pve-template-write-test.$$"
-	if setpriv --reuid="$host_uid" --regid="$host_uid" --clear-groups sh -c ": >'$probe'" 2>/dev/null; then
-		rm -f "$probe"
-		writable=yes
-	else
-		writable=no
+	slot=$(printf '%s\n' "$cfg" | grep -E "^mp[0-9]+: .*[ ,]mp=$at/?(,|\$)" | head -n 1 | cut -d: -f1)
+	if [ -z "$slot" ]; then
+		n=0
+		while printf '%s\n' "$cfg" | grep -q "^mp$n:"; do n=$((n + 1)); done
+		[ "$n" -le 255 ] || die "container $ctid has no free mount point"
+		slot=mp$n
 	fi
-	pct set "$ctid" -mp$n "$dir,mp=/backup"
-	echo "Added mp$n: $dir -> /backup (read-write) to container $ctid."
-	if [ "$writable" = no ]; then
-		cat <<EOT
-The container can't write there yet: its $APP user is uid $host_uid on this
-host. Fix one of these ways, then run the check below:
-  - on this host:  chown -R $host_uid:$host_uid $dir
-    (an NFS export with root squash refuses this: do it on the NAS instead)
-  - on the NAS:    give the folder to a user with uid $host_uid, or set the
-    export's Mapall user to the NAS user that owns the folder (TrueNAS:
-    Shares -> NFS -> the export -> Advanced -> Mapall User/Group)
+
+	if ! command -v bindfs >/dev/null 2>&1; then
+		echo "Installing bindfs on this host (a small Debian package)..."
+		{ apt-get install -y -q bindfs || { apt-get update -q && apt-get install -y -q bindfs; }; } >/dev/null || die "could not install bindfs: apt install bindfs"
+	fi
+
+	# This host's root must be able to write there itself: that is who the NAS sees.
+	probe=.pve-template-write-test.$$
+	if ! (: >"$dir/$probe") 2>/dev/null; then
+		cat >&2 <<EOT
+This host itself can't write to $dir.
+On the NAS, let Proxmox's root in: set the export's Maproot User and Group to
+the NAS user that owns the folder (TrueNAS: Shares -> NFS -> the export ->
+Advanced; plain Linux: root_squash,anonuid=<uid>,anongid=<gid>). Not Mapall:
+that would let every uid in, the containers' too.
+The folder belongs to uid $(stat -c %u "$dir") now. If that is a container's (100000 and
+up), first change the owner on the NAS, of the folder and everything in it.
+Then run this again.
 EOT
+		die "nothing was changed"
 	fi
-	if pct status "$ctid" | grep -q running; then
-		echo "Restart the container to mount it: pct reboot $ctid"
+	rm -f "$dir/$probe"
+	# Nobody but the owner's side: a container's uid on this host gets nothing.
+	chmod o= "$dir" 2>/dev/null || true
+	case $(stat -c %A "$dir") in *---) ;; *) echo "Note: could not close $dir to other users; on the NAS, remove \"other\" permissions from it." >&2 ;; esac
+
+	# The app's user as this host numbers it (+100000 for an unprivileged container).
+	host_uid=$BACKUP_UID
+	if printf '%s\n' "$cfg" | grep -q '^unprivileged: 1'; then host_uid=$((100000 + BACKUP_UID)); fi
+	name=$ctid$(printf '%s' "$at" | tr / -)
+	unit=nas-share-$name.service
+	view=$SHARES/$name
+	new=$(mktemp)
+	cat >"$new" <<EOT
+# Made by pve-template.sh ($APP). Run that again to change it.
+[Unit]
+Description=$dir for container $ctid at $at, written to the NAS as this host
+Wants=network-online.target
+After=network-online.target remote-fs.target pve-cluster.service pvestatd.service
+Before=pve-guests.service
+
+[Service]
+Type=forking
+TimeoutStartSec=180
+# The share first: Proxmox mounts its NFS storages when asked for their status.
+ExecStartPre=/bin/sh -c 'i=0; until mountpoint -q $top && test -d $dir; do i=\$\$((i+1)); test \$\$i -le 30 || exit 1; timeout 20 pvesm status >/dev/null 2>&1; sleep 2; done'
+ExecStartPre=-/bin/umount -l $view
+ExecStartPre=/bin/mkdir -p -m 0700 $SHARES
+ExecStartPre=/bin/mkdir -p $view
+ExecStart=$(command -v bindfs) --force-user=$host_uid --force-group=$host_uid --create-as-mounter --chown-ignore --chgrp-ignore $dir $view
+ExecStopPost=-/bin/umount -l $view
+# Gone when the share is: the container then refuses to start rather than
+# write to this host's disk.
+ExecStopPost=-/bin/rmdir $view
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOT
+	changed=no
+	if ! cmp -s "$new" "$UNITS/$unit" || ! mountpoint -q "$view"; then
+		changed=yes
+		install -m 0644 "$new" "$UNITS/$unit"
+		systemctl daemon-reload
+		systemctl enable -q "$unit"
+		systemctl restart "$unit" || { rm -f "$new"; die "could not start $unit: journalctl -u $unit"; }
 	fi
-	echo "Then check it: pct exec $ctid -- runuser -u $APP_USER -- sh -c 'touch /backup/.test && rm /backup/.test' && echo writable"
-	echo "and press Back up now in the app (or see the README, \"Backups\")."
+	rm -f "$new"
+
+	# A write as the app's user, as the container will do it, and whose it became.
+	# (Entered as root: a container's uid can't reach $SHARES from this host.)
+	if (cd "$view" && setpriv --reuid="$host_uid" --regid="$host_uid" --clear-groups sh -c ": >$probe") 2>/dev/null; then
+		owner=$(stat -c %u "$dir/$probe")
+		rm -f "$dir/$probe"
+	else
+		die "the app's user can't write through $view: journalctl -u $unit (the container was not changed)"
+	fi
+	[ "$owner" != "$host_uid" ] || die "files still arrive on the NAS as uid $host_uid (the container was not changed)"
+
+	want="$view,mp=$at"
+	if [ "$(printf '%s\n' "$cfg" | sed -n "s/^$slot: //p")" != "$want" ]; then
+		changed=yes
+		pct set "$ctid" "-$slot" "$want"
+	fi
+	echo "Container $ctid: $dir is at $at ($slot). The NAS sees uid $owner, never the container's."
+	if [ "$changed" = yes ] && pct status "$ctid" | grep -q running; then
+		echo "Restart the container to use it: pct reboot $ctid"
+	fi
+	if [ -n "$(find "$dir" -uid +99999 -print -quit 2>/dev/null)" ]; then
+		echo "Files from before still belong to a container's uid. After the restart, once:"
+		echo "  chown -R $owner:$(stat -c %g "$dir") $dir     (refused? then change the owner on the NAS)"
+	fi
+	echo "Then check it: pct exec $ctid -- runuser -u $APP_USER -- sh -c 'touch $at/.test && rm $at/.test' && echo writable"
+}
+
+add_backup() {
+	[ "$#" = 2 ] || die "usage: $0 backup <ctid> <host-folder>"
+	add_share "$1" "$2" /backup
+	echo "and press Back up now in the app."
 }
 
 [ "$(id -u)" = 0 ] || die "run this as root on the Proxmox host"
@@ -177,5 +268,6 @@ case ${1:-} in
 download) download ;;
 token) shift; give_token "$@" ;;
 backup) shift; add_backup "$@" ;;
+share) shift; add_share "$@" ;;
 *) usage ;;
 esac

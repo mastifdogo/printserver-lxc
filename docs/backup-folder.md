@@ -2,23 +2,24 @@
 
 The print server writes its backups to **/backup**, a folder on your NAS that the
 Proxmox host mounts and passes into the container. The container itself
-never talks to the NAS and needs no special rights: to The print server, /backup is
+never talks to the NAS and needs no special rights: to the print server, /backup is
 just a folder.
 
 ```
-NAS (NFS export)  ──NFS──▶  Proxmox host  ──bind mount──▶  container
-  backups/printserver             /mnt/pve/nas/backups/printserver      /backup
+NAS (NFS export)  ──NFS──▶  Proxmox host  ──passed in──▶  container
+  backups/printserver      /mnt/pve/nas/printserver          /backup
 ```
+
+The container's user ids stay out of it: the NAS sees every file written by
+the Proxmox host, and inside the container the same files belong to the print server's
+user. So the NAS lets in one user, Proxmox, and a process that broke out
+of a container has no rights on the share.
 
 Each backup is a folder named with its date and time, e.g.
 `printserver-2026-12-19_02-30-00-0600/`, holding one file,
 `printserver-config.tar.gz`: the printers and their drivers, CUPS's
 settings, the admin page's settings and the Raven Compact's calibration.
 Not the admin password: a restored server keeps its own.
-
-(The backup runs as the container's root for now, so the folder belongs to
-uid 100000 on the host. That changes when the print server's backup stops
-using root: this guide will say so.)
 
 ## What you need
 
@@ -39,12 +40,12 @@ Do this once for all your servers.
 3. Limit the share to the Proxmox host's IP address (TrueNAS: **Hosts** or
    **Networks** in the share's settings). Only the host mounts it; the
    containers never do.
-4. Decide who owns the files. Either:
-   - **Mapall** (simplest): set the share's **Mapall User/Group** to a NAS
-     user that owns the dataset (TrueNAS: the share's **Advanced Options**).
-     Every file written through the share then belongs to that user,
-     whatever uid the container uses, and step 3 below needs no `chown`.
-   - or leave it off and give each server's folder to its uid (step 3).
+4. Let the Proxmox host's root in, and nobody else. Set the share's
+   **Maproot User/Group** to a NAS user that owns the dataset (TrueNAS: the
+   share's **Advanced Options**; plain Linux:
+   `root_squash,anonuid=<uid>,anongid=<gid>`). That is the only user id to
+   set, once for all your servers. Leave **Mapall** empty: it would let
+   every user id in, the containers' too.
 5. Recommended: a periodic snapshot task on the dataset (TrueNAS: **Data
    Protection → Periodic Snapshot Tasks**), so a backup deleted by mistake,
    or by a compromised server, can still be got back.
@@ -63,23 +64,15 @@ Do this once for all your servers.
    ls /mnt/pve/nas
    ```
 
-## 3. On the Proxmox host: a folder for The print server
+## 3. On the Proxmox host: a folder for the print server
 
 ```sh
 mkdir -p /mnt/pve/nas/printserver
 ```
 
-Unless the NAS share uses **Mapall** (step 1), give the folder to The print server's
-user. In the container it is `root` (uid 0); in an unprivileged
-container (the default) that is uid 100000 on the host:
-
-```sh
-chown 100000:100000 /mnt/pve/nas/printserver
-chmod 750 /mnt/pve/nas/printserver
-```
-
-If `chown` says *Operation not permitted*, the share squashes root (normal
-and safer): set the owner on the NAS instead, or use Mapall.
+Nothing to `chown`: the folder belongs to whoever the NAS takes Proxmox for.
+If `mkdir` says *Permission denied*, the host itself isn't let in: step 1,
+number 4.
 
 ## 4. Pass the folder into the container
 
@@ -88,14 +81,20 @@ sh pve-template.sh backup <ctid> /mnt/pve/nas/printserver
 pct reboot <ctid>
 ```
 
-This adds a mount point (`mpN: /mnt/pve/nas/printserver,mp=/backup`) to the
-container's settings; you can see it under the container's **Resources** in
-the Proxmox web page. It also checks that The print server's user can write there and,
-if not, says what to change. Doing it by hand instead is the same thing:
+The first time, this installs `bindfs` (a small Debian package) on the host.
+It then sets up a service, `nas-share-<ctid>-backup`, that shows the folder
+to the container as belonging to the print server's user while writing to the NAS as the host, checks
+that a write arrives that way, and adds the mount point
+(`mpN: /run/nas-share/<ctid>-backup,mp=/backup`), which you can see under
+the container's **Resources** in the Proxmox web page. The service starts
+with the host, before the containers.
 
-```sh
-pct set <ctid> -mp1 /mnt/pve/nas/printserver,mp=/backup    # any free mpN
-```
+**Already passed in the old way** (`mpN: /mnt/pve/nas/printserver,mp=/backup`)? Run
+the same two commands: the mount point is replaced. Then run the `chown` the
+script prints, once, so the older files belong to the host too.
+
+**More than one Proxmox node:** the service is on the node you ran this on.
+After moving the container to another node, run it there too.
 
 Mount points like this are left out of Proxmox's own backups of the
 container (vzdump), so the NAS isn't copied into itself.
@@ -143,10 +142,11 @@ ls /mnt/pve/nas/printserver/printserver
 
 | What you see | Why, and what to do |
 |---|---|
-| *Permission denied* | The print server's user (uid 100000 on the host) can't write the folder: step 3, or Mapall on the NAS. |
+| *Permission denied* | Run step 4 again on the host: it checks each part and says which one is wrong (usually the host itself isn't let in: step 1, number 4). |
 | `findmnt /backup` prints nothing | The mount point is missing or the container wasn't restarted: `pct config <ctid> \| grep /backup`, then `pct reboot <ctid>`. |
-| The container won't start after adding it | The host folder doesn't exist (the NAS wasn't mounted when it started): check `ls /mnt/pve/nas` on the host. |
-| *Read-only file system* | The mount point has `ro=1`: `pct set <ctid> -mpN /mnt/pve/nas/printserver,mp=/backup` without it. |
+| The container won't start after adding it | The NAS wasn't there when the host started, so the folder isn't either: check `ls /mnt/pve/nas`, then `systemctl restart nas-share-<ctid>-backup` on the host. |
+| *Transport endpoint is not connected* | The service on the host stopped: `systemctl restart nas-share-<ctid>-backup`, then `pct reboot <ctid>`. |
+| *Read-only file system* | The mount point has `ro=1`: `pct set <ctid> -mpN /run/nas-share/<ctid>-backup,mp=/backup` without it. |
 | *Stale file handle* | The NAS share was recreated: on the host, disable and enable the `nas` storage (or reboot the host), then `pct reboot <ctid>`. |
 
 ## Moving or removing it
@@ -155,6 +155,8 @@ ls /mnt/pve/nas/printserver/printserver
 pct config <ctid> | grep mp=/backup     # which mpN it is
 pct set <ctid> -delete mpN
 pct reboot <ctid>
+systemctl disable --now nas-share-<ctid>-backup
+rm /etc/systemd/system/nas-share-<ctid>-backup.service
 ```
 
 Then run step 4 again with the new folder. The backups already on the NAS

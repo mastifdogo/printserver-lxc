@@ -51,11 +51,10 @@ def place(root: Path, directory: str) -> Path:
 
 
 def _hint(exc: OSError, uid: int, app: str) -> str:
-    host = uid + 100000
     if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
-        return (f" On the Proxmox host, make the folder writable by {app}'s user (uid {uid} in the container, "
-                f"{host} on the host): chown -R {host}:{host} <the folder>, or map all users to it on the NAS; "
-                "and check the mount point isn't read-only (pct config <ctid>).")
+        return (" On the Proxmox host, pass the folder in again: sh pve-template.sh backup <ctid> <the folder on "
+                f"the NAS>. In the container it then belongs to {app}'s user (uid {uid}), and the NAS sees only the "
+                "Proxmox host. Also check the mount point isn't read-only (pct config <ctid>).")
     if exc.errno == errno.ENOSPC:
         return " The NAS is full."
     if exc.errno in (errno.EIO, errno.ESTALE, errno.ETIMEDOUT):
