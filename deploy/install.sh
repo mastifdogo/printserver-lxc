@@ -14,6 +14,15 @@ dep="$src/deploy"
 share=/usr/local/share/printserver
 lib=/usr/local/lib/printserver
 log() { echo "printserver install: $*"; }
+# If this script fails or the release doesn't start, updaters up to v0.7.0 write the
+# version before over the installed files, and fail on a program that is running. So the
+# file in place is never the one AirSane runs from: here, and once it is restarted below.
+fresh_airsaned() {
+	[ -x /usr/local/bin/airsaned ] || return 0
+	cp -p /usr/local/bin/airsaned /usr/local/bin/airsaned.new
+	mv -f /usr/local/bin/airsaned.new /usr/local/bin/airsaned
+}
+fresh_airsaned
 
 # The admin page and the updater are Python (standard library only).
 if ! command -v python3 >/dev/null 2>&1; then
@@ -22,6 +31,10 @@ if ! command -v python3 >/dev/null 2>&1; then
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3 >/dev/null
 fi
 command -v python3 >/dev/null 2>&1 || { echo "install.sh: python3 could not be installed" >&2; exit 1; }
+# The admin page and the backup run as the user printserver, 990:990. If that
+# id is taken here, stop now, with nothing changed.
+export PYTHONDONTWRITEBYTECODE=1
+python3 "$src/app/printserver_setup.py" check
 # PyJWT, for outside access through the VPS (outside_auth.py checks Pocket ID's
 # token). Only needed once /etc/printserver/outside-auth.conf exists; if it can't
 # be installed now the page still runs, and refuses to start once that file is there.
@@ -43,11 +56,13 @@ fi
 
 install -d "$share" /var/lib/printserver
 install -d -m 0755 /etc/printserver
-# The updater: what the admin page asks for, what the updater says back, and
-# its root-only downloads and copies (printserver_update.py).
-install -d -m 0750 /var/lib/printserver/update-config /var/lib/printserver/update-status
-# Backups to an NFS export: the same arrangement (printserver_backup.py).
-install -d -m 0750 /var/lib/printserver/backup-config /var/lib/printserver/backup-status
+# The user printserver, its folders, and the files the admin page had in root's
+# places while it ran as root. Before the programs are replaced: which ones are
+# there now says whether that still has to be done (printserver_setup.py).
+page_was_root=no
+[ -d "$lib" ] && [ ! -e "$lib/service_user.py" ] && page_was_root=yes
+python3 "$src/app/printserver_setup.py" migrate "$lib"
+# The updater's root-only downloads and copies (printserver_update.py).
 install -d -m 0700 /var/cache/printserver-update
 # Where updates come from: root's file, never something the page writes.
 # PRINTSERVER_UPDATE_REPO=owner/name sh deploy/install.sh changes it (a fork).
@@ -60,6 +75,28 @@ if [ -n "$repo" ]; then
 	echo "$repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || { echo "install.sh: '$repo' is not owner/name" >&2; exit 1; }
 	echo "$repo" >/etc/printserver/update-repo
 	chmod 0644 /etc/printserver/update-repo
+fi
+
+# CUPS's configuration is replaced only while it is still the one this
+# project installed. One that was edited stays, but for the admin page's user,
+# which is named in it so that the page can manage printers (cups_policy.py).
+cups=/etc/cups/cupsd.conf
+cups_before=$(cksum "$cups" 2>/dev/null || true)
+if [ "${PRINTSERVER_FRESH:-0}" = 1 ] || { [ -f "$share/cupsd.conf.shipped" ] && cmp -s "$cups" "$share/cupsd.conf.shipped"; } ||
+	cmp -s "$cups" "$dep/files/cupsd.conf"; then
+	install -m 0644 "$dep/files/cupsd.conf" "$cups"
+	install -m 0644 "$dep/files/cupsd.conf" "$share/cupsd.conf.shipped"
+else
+	log "$cups was changed by hand: kept (this release's version is $cups.printserver-new)"
+	install -m 0644 "$dep/files/cupsd.conf" "$cups.printserver-new"
+	cp -p "$cups" "$cups.before-update"
+	if ! python3 "$src/app/cups_policy.py" "$cups"; then
+		log "WARNING: the admin page can't do all it should with printers until $cups allows it"
+	fi
+	if ! cupsd -t >/dev/null 2>&1; then
+		cp -p "$cups.before-update" "$cups"
+		log "WARNING: CUPS rejected the change to $cups; it is as it was, and the admin page can't manage printers"
+	fi
 fi
 
 # Programs.
@@ -95,26 +132,34 @@ if [ -e /etc/systemd/system/printserver-update-check.timer ]; then
 		/etc/systemd/system/timers.target.wants/printserver-update-check.timer
 	rm -f /var/lib/printserver/update-status.json
 fi
-for unit in printserver-admin.service printserver-update.service printserver-update.timer \
-	printserver-update.path printserver-backup.service printserver-backup.timer printserver-backup.path ipp-usb-standalone.service; do
+# Updates start from the Proxmox host only (pve-template.sh update): releases
+# until the page stopped running as root had units that started them from in here.
+updating=no
+if [ -d /run/systemd/system ]; then
+	systemctl stop printserver-update.timer printserver-update.path >/dev/null 2>&1 || true
+	case $(systemctl is-active printserver-update.service 2>/dev/null) in active | activating | deactivating) updating=yes ;; esac
+fi
+rm -f /etc/systemd/system/printserver-update.timer /etc/systemd/system/printserver-update.path
+# The service itself may be what runs this installer: taking its file away would
+# lose its time limit. Nothing starts it any more, and the next update removes it.
+[ "$updating" = yes ] || rm -f /etc/systemd/system/printserver-update.service
+if [ "$page_was_root" = no ]; then
+	# Kept once, so that going back to the version before finds its units enabled.
+	rm -f /etc/systemd/system/timers.target.wants/printserver-update.timer \
+		/etc/systemd/system/paths.target.wants/printserver-update.path
+	rm -rf /var/lib/printserver/update-config /var/lib/printserver/update-status
+fi
+rm -f /var/lib/printserver/backup.lock
+for unit in printserver-admin.service "printserver-restart@.path" "printserver-restart@.service" \
+	printserver-backup-collect.service printserver-backup.service printserver-backup.timer printserver-backup.path ipp-usb-standalone.service; do
 	install -m 0644 "$dep/files/$unit" "/etc/systemd/system/$unit"
 done
 install -m 0644 "$dep/lxc-template/printserver-firstboot.service" /etc/systemd/system/printserver-firstboot.service
 install -d /etc/systemd/system/cups.service.d /etc/systemd/system/tailscaled.service.d
 install -m 0644 "$dep/lxc-template/printserver-after-firstboot.conf" /etc/systemd/system/cups.service.d/firstboot.conf
+install -d /etc/systemd/system/airsaned.service.d
+install -m 0644 "$dep/files/airsaned-stop.conf" /etc/systemd/system/airsaned.service.d/stop.conf
 install -m 0644 "$dep/files/tailscaled-needs-tun.conf" /etc/systemd/system/tailscaled.service.d/needs-tun.conf
-
-# CUPS's configuration is replaced only while it is still the one this
-# project installed; a file someone edited is left alone.
-cups=/etc/cups/cupsd.conf
-if [ "${PRINTSERVER_FRESH:-0}" = 1 ] || { [ -f "$share/cupsd.conf.shipped" ] && cmp -s "$cups" "$share/cupsd.conf.shipped"; } ||
-	cmp -s "$cups" "$dep/files/cupsd.conf"; then
-	install -m 0644 "$dep/files/cupsd.conf" "$cups"
-	install -m 0644 "$dep/files/cupsd.conf" "$share/cupsd.conf.shipped"
-else
-	log "$cups was changed by hand: left as it is (this release's version is $cups.printserver-new)"
-	install -m 0644 "$dep/files/cupsd.conf" "$cups.printserver-new"
-fi
 
 # ipp-usb puts driverless USB devices on the network, not only on localhost.
 if [ -f /etc/ipp-usb/ipp-usb.conf ]; then
@@ -165,20 +210,17 @@ fi
 
 # A container made before the admin page existed: give the page the
 # password first boot made.
-if [ ! -s /etc/printserver/admin.hash ] && [ -s /root/printserver-admin-password ] && id admin >/dev/null 2>&1; then
-	log "setting the admin page's password from /root/printserver-admin-password"
-	/usr/local/sbin/printserver-admin set-password --keep-file --must-change </root/printserver-admin-password
-fi
-# The generated password is still the one in use (its file goes when the
-# admin chooses their own): the next sign-in asks them to choose.
-if [ -s /etc/printserver/admin.hash ] && [ -s /root/printserver-admin-password ]; then
-	touch /etc/printserver/must-change-password
+own=/var/lib/printserver/admin
+if [ ! -s $own/admin.hash ] && [ -s $own/initial-password ] && id admin >/dev/null 2>&1; then
+	log "setting the admin page's password from the one first boot made"
+	/usr/local/sbin/printserver-admin set-password --keep-file --must-change <$own/initial-password
 fi
 
 [ -f "$src/VERSION" ] && install -m 0644 "$src/VERSION" "$share/version"
 
-systemctl enable printserver-firstboot.service printserver-admin.service printserver-update.timer \
-	printserver-update.path printserver-backup.timer printserver-backup.path ipp-usb-standalone.service \
+restarts="printserver-restart@cups.path printserver-restart@avahi-daemon.path printserver-restart@airsaned.path printserver-restart@ipp-usb-standalone.path"
+# shellcheck disable=SC2086 # a list
+systemctl enable $restarts printserver-firstboot.service printserver-admin.service printserver-backup.timer printserver-backup.path ipp-usb-standalone.service \
 	caddy.service >/dev/null 2>&1 || true
 
 # HTTPS through Caddy, on a running system (never in the template: first boot
@@ -201,8 +243,17 @@ fi
 
 if [ -d /run/systemd/system ]; then
 	systemctl daemon-reload
-	systemctl start printserver-update.timer printserver-update.path printserver-backup.timer printserver-backup.path || true
+	# shellcheck disable=SC2086 # a list
+	systemctl start $restarts printserver-backup.timer printserver-backup.path || true
+	[ "$(cksum "$cups" 2>/dev/null || true)" = "$cups_before" ] || systemctl try-restart cups.service || true
 	systemctl try-restart airsaned.service || true
+	# systemctl returns a moment before the program itself runs.
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		pid=$(systemctl show -p MainPID --value airsaned.service 2>/dev/null || true)
+		case "$(readlink "/proc/${pid:-0}/exe" 2>/dev/null || true)" in */airsaned) break ;; esac
+		sleep 0.5
+	done
+	fresh_airsaned
 	if [ "$tls_new" = yes ]; then
 		# The page held ports 80 and 443 itself until now: let go of them, then Caddy
 		# takes them and the page comes back on 127.0.0.1:8080.

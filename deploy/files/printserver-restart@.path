@@ -1,0 +1,14 @@
+# /etc/systemd/system/printserver-restart@.path
+# The only things the admin page can have root do. It creates an empty file
+# named restart-<service> in /var/lib/printserver/actions, and that service is
+# restarted. Enabled by the installer for cups, avahi-daemon, airsaned and
+# ipp-usb-standalone, and for nothing else: a file with another name does nothing.
+[Unit]
+Description=Print server: restart %i when the admin page asks
+
+[Path]
+PathExists=/var/lib/printserver/actions/restart-%i
+Unit=printserver-restart@%i.service
+
+[Install]
+WantedBy=paths.target

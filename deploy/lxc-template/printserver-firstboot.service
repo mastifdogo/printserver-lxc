@@ -3,7 +3,9 @@
 Description=Print server first-boot setup (host keys, admin login)
 ConditionPathExists=!/var/lib/printserver/provisioned
 After=local-fs.target
-Before=cups.service cups.socket cups.path ssh.service caddy.service printserver-admin.service
+# Not cups.socket or cups.path: systemd starts those before any service like this
+# one, and an order it can't keep made it leave CUPS out of the first start.
+Before=cups.service ssh.service caddy.service printserver-admin.service
 
 [Service]
 Type=oneshot

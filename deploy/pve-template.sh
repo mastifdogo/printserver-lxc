@@ -7,6 +7,7 @@
 #   pct create <ctid> local:vztmpl/debian-13-myapp_amd64.tar.zst ...
 #   sh pve-template.sh token <ctid>     # the token, into the container
 #   pct start <ctid>
+#   sh pve-template.sh update <ctid>  # install the newest release, now and later
 #   sh pve-template.sh backup <ctid> <host-folder>   # a NAS folder for backups, at /backup
 #
 # The token is read from GITHUB_TOKEN, or asked for (not shown as it is typed).
@@ -28,11 +29,11 @@ FILE=debian-13-${APP}_amd64.tar.zst
 CACHE=${CACHE:-/var/lib/vz/template/cache}
 API=https://api.github.com
 
-BACKUP_UID=0                            # the user backups are written as, inside the container
-APP_USER=root
+BACKUP_UID=990                          # the user backups are written as, inside the container
+APP_USER=printserver
 
 die() { echo "pve-template: $*" >&2; exit 1; }
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 token() {
 	t=${GITHUB_TOKEN:-}
@@ -97,7 +98,7 @@ give_token() {
 	token
 	if pct status "$ctid" | grep -q running; then
 		printf '%s\n' "$TOKEN" | pct exec "$ctid" -- sh -c "umask 077 && mkdir -p /etc/$APP && cat >/etc/$APP/github-token.tmp && mv /etc/$APP/github-token.tmp /etc/$APP/github-token"
-		echo "Saved the token in container $ctid. Its Updates page's Check now uses it."
+		echo "Saved the token in container $ctid. The next update uses it: sh $0 update $ctid"
 		return
 	fi
 	# Stopped (just created): write into its root filesystem, owned by the
@@ -117,7 +118,7 @@ give_token() {
 	) || rc=$?
 	pct unmount "$ctid" >/dev/null || true
 	[ "$rc" = 0 ] || die "could not write the token into container $ctid"
-	echo "Saved the token in container $ctid. Start it: first boot installs the newest release with it."
+	echo "Saved the token in container $ctid. Start it, then: sh $0 update $ctid"
 }
 
 # The backup folder: a folder on the NAS (usually inside an NFS share the
@@ -141,30 +142,9 @@ add_backup() {
 	n=0
 	while printf '%s\n' "$cfg" | grep -q "^mp$n:"; do n=$((n + 1)); done
 	[ "$n" -le 255 ] || die "container $ctid has no free mount point"
-	# Can the app's user (BACKUP_UID inside the container, +100000 on the host
-	# for an unprivileged container) write there?
-	host_uid=$BACKUP_UID
-	pct config "$ctid" | grep -q '^unprivileged: 1' && host_uid=$((100000 + BACKUP_UID))
-	probe="$dir/.pve-template-write-test.$$"
-	if setpriv --reuid="$host_uid" --regid="$host_uid" --clear-groups sh -c ": >'$probe'" 2>/dev/null; then
-		rm -f "$probe"
-		writable=yes
-	else
-		writable=no
-	fi
 	pct set "$ctid" -mp$n "$dir,mp=/backup"
 	echo "Added mp$n: $dir -> /backup (read-write) to container $ctid."
-	if [ "$writable" = no ]; then
-		cat <<EOT
-The container can't write there yet: its $APP user is uid $host_uid on this
-host. Fix one of these ways, then run the check below:
-  - on this host:  chown -R $host_uid:$host_uid $dir
-    (an NFS export with root squash refuses this: do it on the NAS instead)
-  - on the NAS:    give the folder to a user with uid $host_uid, or set the
-    export's Mapall user to the NAS user that owns the folder (TrueNAS:
-    Shares -> NFS -> the export -> Advanced -> Mapall User/Group)
-EOT
-	fi
+	check_owner "$ctid" "$dir" || true
 	if pct status "$ctid" | grep -q running; then
 		echo "Restart the container to mount it: pct reboot $ctid"
 	fi
@@ -172,10 +152,51 @@ EOT
 	echo "and press Back up now in the app (or see the README, \"Backups\")."
 }
 
+# Whether the app's user can write the backup folder and read and remove every
+# backup already in it (older releases wrote them as the container's root); says
+# what to run if not. The user is BACKUP_UID inside the container, 100000 more
+# on the host for an unprivileged one.
+check_owner() {
+	host_uid=$BACKUP_UID
+	if pct config "$1" | grep -q '^unprivileged: 1'; then host_uid=$((100000 + BACKUP_UID)); fi
+	as_app() { setpriv --reuid="$host_uid" --regid="$host_uid" --clear-groups "$@"; }
+	probe="$2/.pve-template-write-test.$$"
+	# shellcheck disable=SC2016 # $1 is the inner shell's
+	if as_app sh -c ': >"$1" && rm -f "$1"' sh "$probe" 2>/dev/null &&
+		stuck=$(as_app find "$2" \( -type d ! -writable -o ! -readable \) -print -quit 2>/dev/null) && [ -z "$stuck" ]; then
+		echo "The container's $APP_USER user can write $2 and use the backups in it."
+		return 0
+	fi
+	cat <<EOT
+The container can't use all of $2 yet: its $APP_USER user is uid $host_uid
+on this host, and the folder or backups in it belong to someone else. Fix it
+one of these ways (old backups stay readable and removable):
+  - on this host:  chown -R $host_uid:$host_uid $2
+    (an NFS export with root squash refuses this: do it on the NAS instead)
+  - on the NAS:    the same chown on the folder there, or set the export's
+    Mapall user to the NAS user that owns the folder (TrueNAS: Shares -> NFS
+    -> the export -> Advanced -> Mapall User/Group)
+EOT
+	return 1
+}
+
+# Installs the newest release in the container. This is the only way it is
+# updated: nothing inside the container can start an update.
+update() {
+	ctid=${1:-}
+	echo "$ctid" | grep -Eqx '[0-9]{3,9}' || die "usage: $0 update <ctid>"
+	pct config "$ctid" >/dev/null 2>&1 || die "there is no container $ctid"
+	pct status "$ctid" | grep -q running || die "container $ctid is not running: pct start $ctid"
+	pct exec "$ctid" -- "/usr/local/sbin/$APP-update" install || die "the update did not go through (see above)"
+	dir=$(pct config "$ctid" | sed -n 's/^mp[0-9]*: \([^,]*\),\(.*,\)\{0,1\}mp=\/backup\(,.*\)\{0,1\}$/\1/p' | head -n1)
+	if [ -n "$dir" ] && [ -d "$dir" ]; then check_owner "$ctid" "$dir" || true; fi
+}
+
 [ "$(id -u)" = 0 ] || die "run this as root on the Proxmox host"
 case ${1:-} in
 download) download ;;
 token) shift; give_token "$@" ;;
 backup) shift; add_backup "$@" ;;
+update) shift; update "$@" ;;
 *) usage ;;
 esac

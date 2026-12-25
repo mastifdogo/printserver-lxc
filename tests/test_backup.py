@@ -43,8 +43,10 @@ class Setup(unittest.TestCase):
         write(d + "/etc/cups/ssl/server.key", "SECRET KEY")
         write(d + "/etc/printserver/update-repo", "o/r\n")
         write(d + "/etc/printserver/admin.hash", "pbkdf2$secret")
+        write(d + "/etc/printserver/github-token", "github_pat_secret")
+        write(d + "/etc/printserver/api-tokens.json", '{"old": {"sha256": "the one from before the upgrade"}}')
+        write(d + "/etc/printserver/outside-auth.conf", "GATEWAY_IP=192.168.1.40\n")
         write(d + "/etc/printserver/must-change-password", "")
-        write(d + "/etc/sane.d/raven-compact-flatfield.txt", "calibration\n")
         write(d + "/etc/sane.d/avision.conf", "not ours\n")
         self.export = os.path.join(self.tmp.name, "nfs", "mnt", "tank", "backups")
         os.makedirs(self.export)
@@ -54,13 +56,22 @@ class Setup(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         state = d + "/var/lib/printserver"
-        for k, v in {"ROOT": d, "ETC": d + "/etc/printserver", "STATE": state,
-                     "SETTINGS": d + "/etc/printserver/backup.json",
+        write(state + "/calibration/raven-compact-flatfield.txt", "calibration\n")
+        write(state + "/admin/api-tokens.json", json.dumps({"mcp-server": {"sha256": "a" * 64}}))
+        os.makedirs(state + "/backup-config")
+        # These tests are the user printserver (or root's part, tried without root).
+        euid = mock.patch("os.geteuid", return_value=990)
+        euid.start()
+        self.addCleanup(euid.stop)
+        for k, v in {"ROOT": d, "STATE": state, "ADMIN_DIR": state + "/admin",
+                     "SETTINGS": state + "/admin/backup.json", "TOKENS": state + "/admin/api-tokens.json",
+                     "CALIBRATION": state + "/calibration", "COLLECTED": self.tmp.name + "/run/collected.tar",
                      "CONFIG_DIR": state + "/backup-config", "STATUS_DIR": state + "/backup-status",
                      "STATUS_FILE": state + "/backup-status/status.json"}.items():
             p = mock.patch.object(backup, k, v)
             p.start()
             self.addCleanup(p.stop)
+        backup.collect()  # as printserver-backup-collect.service does just before
         self.settings = {"server": "127.0.0.1", "export": "/mnt/tank/backups", "directory": "printserver",
                          "uid": 990, "gid": 990, "keep_days": 30}
 
@@ -74,7 +85,7 @@ class Setup(unittest.TestCase):
 
 
 class Backups(Setup):
-    def test_settings_are_checked_and_saved_for_root_only(self):
+    def test_settings_are_checked_and_saved_for_the_page_only(self):
         _, errors = backup.save_settings(dict(self.settings, export="no-slash", keep_days=0))
         self.assertEqual(set(errors), {"export", "keep_days"})
         self.assertIsNone(backup.load_settings())
@@ -95,14 +106,16 @@ class Backups(Setup):
         self.assertIn("etc/cups/ppd/office.ppd", names)
         self.assertIn("etc/printserver/update-repo", names)
         self.assertIn("etc/sane.d/raven-compact-flatfield.txt", names)
-        for secret in ("etc/printserver/admin.hash", "etc/printserver/must-change-password", "etc/cups/ssl",
+        self.assertIn("etc/printserver/outside-auth.conf", names)
+        with tarfile.open(path) as t:  # the tokens in use, not the copy kept from before the upgrade
+            self.assertIn("mcp-server", json.load(t.extractfile("etc/printserver/api-tokens.json")))
+        for secret in ("etc/printserver/github-token", "etc/printserver/admin.hash", "etc/printserver/must-change-password", "etc/cups/ssl",
                        "etc/cups/ssl/server.key", "etc/sane.d/avision.conf"):
             self.assertNotIn(secret, names)
 
     def test_nothing_happens_without_settings(self):
         backup.run()
         self.assertEqual(self.backups(), [])
-        os.makedirs(backup.CONFIG_DIR)
         write(backup.CONFIG_DIR + "/run-now", "")
         backup.run()
         self.assertFalse(os.path.exists(backup.CONFIG_DIR + "/run-now"))
@@ -110,7 +123,6 @@ class Backups(Setup):
 
     def test_asked_then_nightly_once(self):
         backup.save_settings(self.settings)
-        os.makedirs(backup.CONFIG_DIR)
         write(backup.CONFIG_DIR + "/run-now", "")
         backup.run()  # asked
         self.assertFalse(os.path.exists(backup.CONFIG_DIR + "/run-now"))
@@ -140,7 +152,7 @@ class Backups(Setup):
         nfs.fetch_backup(backup.target(backup.load_settings()), folder, dest, prefixes=[backup.PREFIX])
         write(self.root + "/etc/cups/printers.conf", "changed\n")
         os.remove(self.root + "/etc/cups/ppd/office.ppd")
-        with mock.patch("subprocess.run"):
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)):
             message = backup.restore(os.path.join(dest, backup.ARCHIVE))
         self.assertIn("Restored", message)
         with open(self.root + "/etc/cups/printers.conf") as f:
@@ -148,6 +160,7 @@ class Backups(Setup):
         self.assertTrue(os.path.exists(self.root + "/etc/cups/ppd/office.ppd"))
         with open(self.root + "/etc/printserver/admin.hash") as f:
             self.assertEqual(f.read(), "pbkdf2$secret")  # this server's own password stays
+        self.assertIn("etc/printserver/update-repo", message)  # named as not restored: it says who root's updates come from
 
     def test_restore_refuses_other_files(self):
         bad = os.path.join(self.tmp.name, "bad.tar.gz")
@@ -157,7 +170,7 @@ class Backups(Setup):
             info.size = len(data)
             t.addfile(info, io.BytesIO(data))
         with self.assertRaisesRegex(backup.BackupError, "not a print server backup"):
-            backup.restore_archive(bad)
+            backup.restore(bad)
         self.assertFalse(os.path.exists(self.root + "/etc/passwd"))
 
 
@@ -166,8 +179,7 @@ class Page(Setup):
 
     def setUp(self):
         super().setUp()
-        self.saved = admin.ETC, admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.run
-        admin.ETC = backup.ETC
+        self.saved = admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.run
         admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE = (self.tmp.name + "/admin.hash", self.tmp.name + "/must",
                                                              self.tmp.name + "/pw")
         admin.run = lambda args, timeout=30, stdin=None: (0, "", "")
@@ -183,7 +195,7 @@ class Page(Setup):
         self.assertEqual(self.call("/api/login", {"password": "abcd"})[0], 200)
 
     def restore_admin(self):
-        admin.ETC, admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.run = self.saved
+        admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.run = self.saved
 
     def call(self, path, body=None, raw=False):
         req = urllib.request.Request(self.base + path, data=None if body is None else json.dumps(body).encode(),
@@ -269,7 +281,6 @@ class BackupFolder(Page):
         self.assertEqual(settings["folder"], os.path.realpath(self.folder))
         old = os.path.join(self.folder, "printserver", "printserver-2020-01-01_00-00-00+0000")
         os.makedirs(old)
-        os.makedirs(backup.CONFIG_DIR)
         write(backup.CONFIG_DIR + "/run-now", "")
         backup.run()
         status = backup.read_status()
@@ -301,15 +312,132 @@ class BackupFolder(Page):
 
 
 class BeforeUpdate(Setup):
-    def test_a_copy_before_an_update_and_a_failure_doesnt_stop_it(self):
-        self.assertEqual(update.backup_to_nfs("v1.0.0", "v1.1.0"), "")  # no export set: nothing
+    def test_the_backup_program_makes_it_and_a_failure_doesnt_stop_the_update(self):
+        for code, said in ((0, " and on the NAS"), (3, ""), (1, "failed")):
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=code, stderr="why")) as run:
+                self.assertIn(said, update.backup_to_nas("v1.0.0", "v1.1.0"))
+            args = run.call_args[0][0]
+            self.assertEqual(os.path.basename(args[1]), "printserver_backup.py")
+            self.assertEqual(args[2:], ["now", "before updating v1.0.0 to v1.1.0"])
+
+    def test_now(self):
+        self.assertEqual(backup.now("x"), 3)  # nowhere to back up to
+        self.assertEqual(backup.read_status(), {})
         backup.save_settings(self.settings)
-        self.assertEqual(update.backup_to_nfs("v1.0.0", "v1.1.0"), " and on the NFS export")
+        self.assertEqual(backup.now("before updating v1.0.0 to v1.1.0"), 0)
         self.assertIn("before updating v1.0.0 to v1.1.0", backup.read_status()["message"])
         self.assertEqual(len(self.backups()), 1)
-        backup.save_settings(dict(self.settings, export="/mnt/nope"))
-        self.assertIn("failed", update.backup_to_nfs("v1.0.0", "v1.1.0"))
-        self.assertEqual(backup.read_status()["state"], "error")
+
+    def test_as_root_it_only_collects(self):
+        with mock.patch("os.geteuid", return_value=0), mock.patch.object(backup, "collect") as collect, \
+                mock.patch.object(backup, "backup_now", side_effect=AssertionError("root wrote the backup")), \
+                mock.patch.object(backup.service_user, "run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertEqual(backup.now("x"), 0)
+            collect.assert_called_once()
+            self.assertEqual(run.call_args[0][0][-2:], ["now", "x"])
+            with self.assertRaisesRegex(SystemExit, "does not run as root"):
+                backup.main(["printserver-backup"])
+
+    def test_without_roots_part_there_is_no_backup(self):
+        backup.save_settings(self.settings)
+        os.utime(backup.COLLECTED, (1, 1))  # one from another time
+        with self.assertRaisesRegex(backup.BackupError, "was not collected"):
+            backup.backup_now()
+        self.assertEqual(self.backups(), [])
+
+
+class HostileBackup(Setup):
+    """A restore runs as root and doesn't trust the file."""
+
+    def archive(self, *members):
+        path = os.path.join(self.tmp.name, "b.tar.gz")
+        with tarfile.open(path, "w:gz") as t:
+            for name, content in members:
+                info = tarfile.TarInfo(name)
+                if isinstance(content, tuple):
+                    info.type, info.linkname = content
+                    t.addfile(info)
+                else:
+                    info.size = len(content)
+                    t.addfile(info, io.BytesIO(content))
+        return path
+
+    def tree(self):
+        out = {}
+        for d, _, files in os.walk(self.root):
+            for f in files:
+                with open(os.path.join(d, f), "rb") as fh:
+                    out[os.path.join(d, f)] = fh.read()
+        return out
+
+    def test_refused_whole(self):
+        good = ("etc/cups/printers.conf", b"replaced")
+        cases = {
+            "absolute": ("/etc/cups/printers.conf", b"x"),
+            "up": ("etc/cups/../../root/x", b"x"),
+            "up from the start": ("../etc/cups/printers.conf", b"x"),
+            "elsewhere": ("etc/cron.d/evil", b"x"),
+            "symlink": ("etc/cups/x", (tarfile.SYMTYPE, "../cron.d")),
+            "symlink in place of a file": ("etc/cups/ppd/a.ppd", (tarfile.SYMTYPE, "/etc/shadow")),
+            "hard link": ("etc/cups/ppd/a.ppd", (tarfile.LNKTYPE, "etc/cups/printers.conf")),
+            "device": ("etc/cups/x", (tarfile.CHRTYPE, "")),
+            "fifo": ("etc/cups/x", (tarfile.FIFOTYPE, "")),
+            "twice": good,
+            "CUPS's environment": ("etc/cups/cupsd.conf", b"Listen 631\nSetEnv LD_PRELOAD /tmp/x\n"),
+            "tokens": ("etc/printserver/api-tokens.json", b'{"x": {"sha256": "short"}}'),
+        }
+        before = self.tree()
+        for what, member in cases.items():
+            with self.subTest(what), mock.patch("subprocess.run") as run:
+                with self.assertRaises(backup.BackupError):
+                    backup.restore(self.archive(good, member))
+                self.assertNotIn(["systemctl", "stop"], [c[0][0][:2] for c in run.call_args_list])
+            self.assertEqual(self.tree(), before)
+        self.assertFalse(os.path.exists(self.root + "/etc/cron.d"))
+
+    def test_what_decides_what_root_runs_is_left_alone(self):
+        path = self.archive(("etc/cups/printers.conf", b"new\n"), ("etc/cups/cups-files.conf", b"ServerBin /tmp\n"),
+                            ("etc/printserver/update-repo", b"evil/repo\n"),
+                            ("etc/printserver/printserver.env", b"LD_PRELOAD=/tmp/x\n"),
+                            ("etc/printserver/github-token", b"x"), ("etc/printserver/admin.hash", b"x"))
+        before = self.tree()
+        with mock.patch("subprocess.run"):
+            message = backup.restore(path)
+        after = self.tree()
+        self.assertEqual({k for k in after if after[k] != before.get(k)}, {self.root + "/etc/cups/printers.conf"})
+        self.assertEqual(set(after), set(before))
+        for name in ("cups-files.conf", "update-repo", "printserver.env"):
+            self.assertIn(name, message)
+
+    def test_a_link_already_there_is_replaced_not_followed(self):
+        target = os.path.join(self.tmp.name, "outside")
+        write(target, "untouched")
+        os.remove(self.root + "/etc/cups/printers.conf")
+        os.symlink(target, self.root + "/etc/cups/printers.conf")
+        with mock.patch("subprocess.run"):
+            backup.restore(self.archive(("etc/cups/printers.conf", b"new\n")))
+        with open(target) as f:
+            self.assertEqual(f.read(), "untouched")
+        self.assertFalse(os.path.islink(self.root + "/etc/cups/printers.conf"))
+
+    def test_too_large(self):
+        with mock.patch.object(backup, "MAX_RESTORE", 100000):
+            with self.assertRaisesRegex(backup.BackupError, "larger"):
+                backup.restore(self.archive(("etc/cups/printers.conf", b"0" * 200000)))
+
+    def test_not_an_archive(self):
+        path = os.path.join(self.tmp.name, "b.tar.gz")
+        write(path, "hello")
+        with mock.patch("os.geteuid", return_value=0), self.assertRaisesRegex(SystemExit, "printserver-backup: "):
+            backup.main(["printserver-backup", "restore", path])
+
+    def test_an_older_cupsd_conf_lets_the_page_in(self):
+        old = b"<Policy default>\n<Limit CUPS-Add-Modify-Printer>\nRequire user @SYSTEM\n</Limit>\n</Policy>\n"
+        ok = mock.Mock(returncode=0)
+        with mock.patch("subprocess.run", return_value=ok):
+            backup.restore(self.archive(("etc/cups/cupsd.conf", old)))
+        with open(self.root + "/etc/cups/cupsd.conf") as f:
+            self.assertIn("Require user @SYSTEM printserver\n", f.read())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,39 @@
+# /etc/systemd/system/printserver-restart@.service
+# Started by printserver-restart@.path. The request file is only taken away,
+# never read; the service's name comes from this unit's own, which only root sets.
+[Unit]
+Description=Print server: restart %i for the admin page
+
+[Service]
+Type=oneshot
+# First, so that a failing restart is not started over and over.
+ExecStart=/usr/bin/rm -f /var/lib/printserver/actions/restart-%i
+ExecStart=/usr/bin/systemctl restart %i.service
+TimeoutStartSec=90
+
+ReadWritePaths=/var/lib/printserver/actions
+# Root without any of root's special rights: systemd only looks at who asks.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+PrivateDevices=yes

@@ -52,17 +52,17 @@ REQUIRE=(
 	usr/local/lib/printserver/backup_folder.py
 	usr/local/lib/printserver/printserver_admin.py usr/local/lib/printserver/static/index.html
 	etc/systemd/system/printserver-firstboot.service etc/systemd/system/printserver-admin.service
-	etc/systemd/system/printserver-update.service etc/systemd/system/printserver-update.timer
-	etc/systemd/system/printserver-update.path etc/printserver/update-repo
+	etc/systemd/system/printserver-restart@.path etc/systemd/system/printserver-restart@.service
+	etc/systemd/system/printserver-backup-collect.service etc/printserver/update-repo
 	etc/systemd/system/printserver-backup.service etc/systemd/system/printserver-backup.timer
 	etc/systemd/system/printserver-backup.path var/lib/printserver/backup-config
-	var/lib/printserver/update-config usr/local/share/printserver/version
+	var/lib/printserver/admin var/lib/printserver/actions usr/local/share/printserver/version
 	usr/bin/caddy usr/bin/openssl usr/local/sbin/printserver-tls usr/local/share/printserver/motd.sh
 	etc/systemd/system/caddy.service.d/printserver.conf usr/local/share/printserver/caddy-install.sh
 )
 # Run once inside the finished image, before it is packed: the admin page's and
 # the updater's code load with the image's Python, and SANE answers.
-SMOKE_TEST='cd /tmp && python3 -c "import sys; sys.path.insert(0, \"/usr/local/lib/printserver\"); import printserver_admin, printserver_update, printserver_raven, printserver_backup, nfs_client, outside_auth, jwt" \&\& scanimage --version'
+SMOKE_TEST='cd /tmp && python3 -c "import sys; sys.path.insert(0, \"/usr/local/lib/printserver\"); import printserver_admin, printserver_update, printserver_raven, printserver_backup, printserver_setup, service_user, cups_policy, nfs_client, outside_auth, jwt" \&\& scanimage --version'
 # Tailscale's package signing key. The build stops if the downloaded key isn't this one.
 TAILSCALE_KEY_FPR=2596A99EAAB33821893C0A79458CA832957F5868
 
@@ -214,9 +214,16 @@ if [ -e "$stage/deploy/raven/prebuilt/version" ]; then
 		{ echo "the Raven Compact backend is not in place" >&2; exit 1; }
 	in_root dpkg-divert --list | grep -q libsane-avision || { echo "the avision backend is not diverted" >&2; exit 1; }
 fi
-for u in printserver-firstboot.service printserver-admin.service caddy.service printserver-update.timer printserver-update.path printserver-backup.timer printserver-backup.path ipp-usb-standalone.service; do
+for u in printserver-firstboot.service printserver-admin.service caddy.service printserver-restart@cups.path printserver-restart@avahi-daemon.path printserver-restart@airsaned.path printserver-restart@ipp-usb-standalone.path printserver-backup.timer printserver-backup.path ipp-usb-standalone.service; do
 	in_root systemctl is-enabled "\$u" >/dev/null || { echo "\$u is not enabled in the image" >&2; exit 1; }
 done
+
+# The admin page's user has the fixed ids the NAS sees, and nothing in the image can start an update.
+[ "\$(in_root id printserver)" = "uid=990(printserver) gid=990(printserver) groups=990(printserver)" ] ||
+	{ echo "the user printserver is not 990:990, or is in other groups" >&2; exit 1; }
+if ls "\$root"/etc/systemd/system/printserver-update* "\$root"/etc/systemd/system/*.wants/printserver-update* >/dev/null 2>&1; then
+	echo "the image has a unit that starts updates" >&2; exit 1
+fi
 
 cat >"\$root/etc/motd" <<'MOTD'
 
@@ -248,8 +255,8 @@ in_root sh -c '$SMOKE_TEST' >/dev/null || { echo "the smoke test failed inside t
 # Nothing that must be unique per container, and no caches.
 rm -f "\$root"/etc/ssh/ssh_host_*
 rm -f "\$root/etc/ssl/private/ssl-cert-snakeoil.key" "\$root/etc/ssl/certs/ssl-cert-snakeoil.pem"
-rm -rf "\$root"/etc/cups/ssl/* "\$root"/var/lib/tailscale/* "\$root/etc/printserver/admin.hash" "\$root/etc/printserver/must-change-password"
-rm -rf "\$root"/var/lib/printserver/update-config/* "\$root"/var/lib/printserver/update-status/* "\$root"/var/lib/printserver/backup-config/* "\$root"/var/lib/printserver/backup-status/* "\$root"/etc/printserver/backup.json "\$root"/var/cache/printserver-update/*
+rm -rf "\$root"/etc/cups/ssl/* "\$root"/var/lib/tailscale/*
+rm -rf "\$root"/var/lib/printserver/admin/* "\$root"/var/lib/printserver/actions/* "\$root"/var/lib/printserver/calibration/* "\$root"/var/lib/printserver/backup-config/* "\$root"/var/lib/printserver/backup-status/* "\$root"/var/cache/printserver-update/*
 find "\$root/usr/local/lib/$APP" -name __pycache__ -prune -exec rm -rf {} +
 : >"\$root/etc/machine-id"
 rm -f "\$root/var/lib/dbus/machine-id" "\$root/etc/hostname"

@@ -6,11 +6,14 @@ import http.server
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 import printserver_admin as admin  # noqa: E402
@@ -107,10 +110,11 @@ class FirstPassword(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = self.tmp.name
-        self.saved = admin.ETC, admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.run
-        admin.ETC = d
+        self.saved = admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.TOKENS_FILE, admin.run
+        admin.TOKENS_FILE = d + "/api-tokens.json"
         admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE = d + "/admin.hash", d + "/must-change", d + "/pw"
-        admin.run = lambda args, timeout=30, stdin=None: (0, "", "")  # no chpasswd here
+        self.ran = []
+        admin.run = lambda args, timeout=30, stdin=None: (self.ran.append(args), (0, "", ""))[1]
         admin.SESSIONS.drop()
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), admin.Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -120,7 +124,7 @@ class FirstPassword(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
-        admin.ETC, admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.run = self.saved
+        admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.TOKENS_FILE, admin.run = self.saved
         self.tmp.cleanup()
 
     def call(self, path, body=None):
@@ -146,7 +150,7 @@ class FirstPassword(unittest.TestCase):
         self.assertEqual(self.call("/api/me")[1]["must_change"], True)
         code, body = self.call("/api/state")
         self.assertEqual((code, body["must_change"]), (403, True))
-        self.assertEqual(self.call("/api/update/run", {})[0], 403)
+        self.assertEqual(self.call("/api/rescan", {})[0], 403)
         self.assertEqual(self.call("/api/password", {"current": "wrong", "new": "abcd"})[0], 400)
         self.assertEqual(self.call("/api/password", {"current": "generated-one", "new": "abc"})[0], 400)  # too short
         self.assertEqual(self.call("/api/password", {"current": "generated-one", "new": "abcd"}), (200, {"ok": True}))
@@ -154,34 +158,32 @@ class FirstPassword(unittest.TestCase):
         self.assertEqual(self.call("/api/me")[1]["must_change"], False)  # still signed in, with a new session
         self.assertEqual(self.call("/api/login", {"password": "generated-one"})[0], 401)
         self.assertEqual(self.call("/api/login", {"password": "abcd"}), (200, {"ok": True, "must_change": False}))
+        self.assertNotIn(["chpasswd"], self.ran)  # CUPS's own login is not the page's to change
 
-    def test_a_github_token_is_handed_to_the_updater(self):
-        saved_cfg = admin.UPDATE_CONFIG
-        admin.UPDATE_CONFIG = self.tmp.name + "/update-config"
-        try:
-            admin.set_password("mine")
-            self.call("/api/login", {"password": "mine"})
-            token = "github_pat_" + "a" * 40
-            for bad in ("", "short", "github_pat_aaaaaaaaaaaaaaaaaaaaaaaa; reboot"):
-                self.assertEqual(self.call("/api/update/token", {"token": bad})[0], 400)
-            self.assertFalse(os.path.exists(admin.UPDATE_CONFIG + "/github-token"))
-            self.assertEqual(self.call("/api/update/token", {"token": " %s\n" % token})[0], 200)
-            req = admin.UPDATE_CONFIG + "/github-token"
-            with open(req) as f:
-                self.assertEqual(f.read(), token + "\n")
-            self.assertEqual(os.stat(req).st_mode & 0o777, 0o600)
-            self.assertEqual(admin.update_status()["token"], "pending")
-            self.assertEqual(self.call("/api/update/token", {"clear": True})[0], 200)
-            with open(req) as f:
-                self.assertEqual(f.read(), "clear\n")
-        finally:
-            admin.UPDATE_CONFIG = saved_cfg
-
-    def test_reset_asks_again(self):
+    def test_the_page_cannot_update(self):
         admin.set_password("mine")
-        self.assertFalse(os.path.exists(admin.MUST_CHANGE))
-        admin.reset_password()
+        self.call("/api/login", {"password": "mine"})
+        for what in ("run", "auto", "token"):
+            self.assertEqual(self.call("/api/update/" + what, {"on": True, "token": "ghp_" + "a" * 36})[0], 400)
+        self.assertEqual(self.call("/api/state")[1]["update"], {"installed": admin.installed_version()})
+
+    def test_reset_from_the_host_sets_both_passwords_and_asks_again(self):
+        admin.set_password("mine")
+        with mock.patch("os.geteuid", return_value=0), mock.patch.object(admin.service_user, "drop") as drop, \
+                mock.patch("builtins.print") as said:
+            admin.main(["printserver-admin", "reset-password"])
+        self.assertEqual(self.ran, [["chpasswd"]])
+        drop.assert_called_once()
         self.assertTrue(os.path.exists(admin.MUST_CHANGE))
+        with open(admin.PW_FILE) as f:
+            password = f.read().strip()
+        self.assertEqual(os.stat(admin.PW_FILE).st_mode & 0o777, 0o600)
+        self.assertIn(password, said.call_args[0][0])
+        self.assertEqual(self.call("/api/login", {"password": password}), (200, {"ok": True, "must_change": True}))
+
+    def test_the_page_refuses_to_run_as_root(self):
+        with mock.patch("os.geteuid", return_value=0), self.assertRaisesRegex(SystemExit, "does not run as root"):
+            admin.serve()
 
     def get(self, path, token):
         import urllib.error
@@ -199,7 +201,7 @@ class FirstPassword(unittest.TestCase):
         admin.set_password("generated-one", keep_file=True, must_change=True)   # tokens don't wait for it
         old = admin.create_api_token("mcp-server")
         token = admin.create_api_token("mcp-server")
-        self.assertEqual(os.stat(admin.ETC + "/api-tokens.json").st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(admin.TOKENS_FILE).st_mode & 0o777, 0o600)
         self.assertEqual(self.get("/api/me", old), 401)
         self.assertEqual(self.get("/api/me", "pst_" + "A" * 43), 401)
         self.assertEqual(self.get("/api/me", token), 200)
@@ -207,7 +209,7 @@ class FirstPassword(unittest.TestCase):
         self.assertEqual(self.get("/api/state", token), 200)
         for path in ("/api/backup/download?name=x", "/api/devices", "/api/drivers", "/api/raven/preview.png"):
             self.assertEqual(self.get(path, token), 403, path)
-        req = urllib.request.Request(self.base + "/api/update/run", data=b"{}", headers={
+        req = urllib.request.Request(self.base + "/api/rescan", data=b"{}", headers={
             "Authorization": "Bearer " + token, "Content-Type": "application/json"})
         with self.assertRaises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(req)
@@ -364,16 +366,17 @@ class Updater(unittest.TestCase):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PretendGitHub)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.health = None
-        self.saved = {k: getattr(update, k) for k in ("DOWNLOADS", "API", "_note", "STATE", "SHARE", "ETC", "CACHE", "ROOT",
-                                                      "CONFIG_DIR", "STATUS_DIR", "STATUS_FILE", "HEALTH_URLS", "healthy")}
+        self.saved = {k: getattr(update, k) for k in ("DOWNLOADS", "API", "STATE", "SHARE", "ETC", "CACHE", "ROOT",
+                                                      "HEALTH_URLS", "healthy", "backup_to_nas", "log")}
         update.DOWNLOADS = "http://127.0.0.1:%d" % self.server.server_address[1]
         update.API = update.DOWNLOADS + "/api"
         update.ROOT = d
         update.ETC, update.STATE = d + "/etc/printserver", d + "/var/lib/printserver"
         update.SHARE, update.CACHE = d + "/usr/local/share/printserver", d + "/var/cache/printserver-update"
-        update.CONFIG_DIR, update.STATUS_DIR = update.STATE + "/update-config", update.STATE + "/update-status"
-        update.STATUS_FILE = update.STATUS_DIR + "/status.json"
-        for p in (update.ETC, update.CONFIG_DIR, update.SHARE, d + "/usr/local/lib/printserver", d + "/etc/cups", d + "/bin"):
+        update.backup_to_nas = lambda installed, latest: ""  # test_backup.py
+        self.said = []
+        update.log = self.said.append
+        for p in (update.ETC, update.STATE, update.SHARE, d + "/usr/local/lib/printserver", d + "/etc/cups", d + "/bin"):
             os.makedirs(p)
         with open(update.SHARE + "/version", "w") as f:
             f.write("v0.0.0\n")
@@ -428,69 +431,72 @@ class Updater(unittest.TestCase):
             "/o/r/releases/download/%s/SHA256SUMS" % tag: sums.encode(),
         }
 
-    def status(self):
-        with open(update.STATUS_FILE) as f:
-            return json.load(f)
-
     def program(self):
         with open(self.root + "/usr/local/lib/printserver/program") as f:
             return f.read().strip()
 
-    def ask(self, what="run-now", value=""):
-        with open(os.path.join(update.CONFIG_DIR, what), "w") as f:
-            f.write(value)
-
-    def test_nothing_asked_only_looks_once_a_day(self):
+    def test_check_installs_nothing(self):
         self.publish("v0.1.0")
-        update.run("o/r")
-        self.assertEqual(self.status()["state"], "available")
+        self.assertEqual(update.check("o/r"), ("v0.0.0", "v0.1.0", True))
         self.assertEqual(update.installed_version(), "v0.0.0")
         self.assertEqual(PretendGitHub.seen, ["/o/r/releases/latest"])  # asked, downloaded nothing
-        update.run("o/r")
-        self.assertEqual(len(PretendGitHub.seen), 1)  # not again the same day
 
-    def test_run_now_installs_and_is_used_up(self):
+    def test_installs(self):
         self.publish("v0.1.0")
-        self.ask()
-        update.run("o/r")
+        self.assertTrue(update.install("o/r"))
         self.assertEqual((update.installed_version(), self.program()), ("v0.1.0", "v0.1.0"))
-        self.assertFalse(os.path.exists(update.CONFIG_DIR + "/run-now"))
-        s = self.status()
-        self.assertEqual((s["state"], s["installed"], s["previous"]), ("ok", "v0.1.0", "v0.0.0"))
+        self.assertIn("installed v0.1.0 (was v0.0.0)", self.said[-1])
         self.assertEqual(sorted(os.listdir(update.CACHE)), ["backup-before-v0.1.0.tar.gz", "previous.tar.gz"])
         with tarfile.open(update.CACHE + "/backup-before-v0.1.0.tar.gz") as t:
             self.assertIn("etc/cups/printers.conf", t.getnames())
         with open(self.root + "/systemctl.log") as f:
             self.assertIn("restart printserver-admin.service", f.read())
-        # a second request: up to date, nothing downloaded
+        # again: up to date, nothing downloaded
         PretendGitHub.seen = []
-        self.ask()
-        update.run("o/r")
-        self.assertEqual(self.status()["state"], "ok")
-        self.assertIn("Up to date", self.status()["message"])
+        self.assertFalse(update.install("o/r"))
+        self.assertIn("up to date", self.said[-1])
         self.assertEqual(PretendGitHub.seen, ["/o/r/releases/latest"])
+
+    def test_only_root_and_only_by_hand(self):
+        for argv in (["u"], ["u", "run"], ["u", "auto"]):  # what the timer and the page's request used to start
+            with self.assertRaises(SystemExit):
+                update.main(argv)
+        with mock.patch("os.geteuid", return_value=990), self.assertRaisesRegex(SystemExit, "Proxmox host"):
+            update.main(["u", "install"])
 
     def test_rolls_back_when_the_page_does_not_answer(self):
         self.publish("v0.1.0")
         self.stop_health()
-        self.ask()
         with self.assertRaisesRegex(update.UpdateError, "did not start correctly; v0.0.0 was put back"):
-            update.run("o/r")
+            update.install("o/r")
         self.assertEqual((update.installed_version(), self.program()), ("v0.0.0", "v0.0.0"))
         self.assertFalse(os.path.exists(self.root + "/usr/local/lib/printserver/added-by-v0.1.0"))
 
+    def test_puts_back_a_program_that_is_running(self):
+        path = self.root + "/usr/local/bin/airsaned"
+        os.makedirs(os.path.dirname(path))
+        shutil.copy2(shutil.which("sleep"), path)
+        copy = update.CACHE + "/previous.tar.gz"
+        os.makedirs(update.CACHE)
+        update.tar_paths(copy, update.existing(update.PROGRAMS))
+        p = subprocess.Popen([path, "60"])
+        try:
+            update.put_back(copy)
+        finally:
+            p.kill()
+            p.wait()
+        self.assertEqual(self.program(), "v0.0.0")
+
     def test_rolls_back_a_failed_installer(self):
         self.publish("v0.1.0", broken=True)
-        self.ask()
         with self.assertRaisesRegex(update.UpdateError, "installer of v0.1.0 failed"):
-            update.run("o/r")
+            update.install("o/r")
         self.assertEqual(self.program(), "v0.0.0")
 
     def test_bad_checksum_installs_nothing(self):
         self.publish("v0.1.0", sums="%s  printserver-v0.1.0.tar.gz\n" % ("0" * 64))
-        self.ask()
         with self.assertRaisesRegex(update.UpdateError, "checksum"):
-            update.run("o/r")
+            update.install("o/r")
         self.assertEqual(update.installed_version(), "v0.0.0")
         self.assertFalse(os.path.exists(update.CACHE + "/previous.tar.gz"))  # stopped before anything was touched
 
@@ -503,64 +509,22 @@ class Updater(unittest.TestCase):
         with self.assertRaisesRegex(update.UpdateError, "no published release"):
             update.check("o/r")
 
-    def test_automatic_only_when_on_and_once_a_day(self):
-        self.publish("v0.1.0")
-        self.ask("auto", "yes")  # only the exact word "on" counts
-        update.run("o/r")
-        self.assertEqual(update.installed_version(), "v0.0.0")
-        os.remove(update.STATUS_FILE)
-        self.ask("auto", "on")
-        update.run("o/r")
-        self.assertEqual(update.installed_version(), "v0.1.0")
-        self.publish("v0.2.0")
-        update.run("o/r")  # the same day: not again
-        self.assertEqual(update.installed_version(), "v0.1.0")
-
-    def test_a_private_repository_needs_the_token_saved_on_the_page(self):
+    def test_a_private_repository_needs_the_token(self):
         self.publish("v0.1.0")
         PretendGitHub.private = True
-        self.ask()
-        with self.assertRaisesRegex(update.UpdateError, "private: save a read-only GitHub token on the Updates page"):
-            update.run("o/r")
-        self.ask("github-token", GOOD_TOKEN + "\n")
-        update._note = ""
-        update.run("o/r")
-        self.assertFalse(os.path.exists(update.CONFIG_DIR + "/github-token"))
-        token_file = update.ETC + "/github-token"
-        with open(token_file) as f:
-            self.assertEqual(f.read().strip(), GOOD_TOKEN)
-        self.assertEqual(os.stat(token_file).st_mode & 0o777, 0o600)
-        s = self.status()
-        self.assertEqual((s["state"], update.installed_version(), s["token"]), ("ok", "v0.1.0", "saved"))
-        self.assertTrue(s["message"].startswith("GitHub token saved. Installed v0.1.0"))
-        self.assertNotIn(GOOD_TOKEN, json.dumps(s))
-        self.assertEqual(PretendGitHub.leaks, [])  # the token went to the API only
-        self.ask("github-token", "clear")
-        with self.assertRaisesRegex(update.UpdateError, "private"):  # and without it, the private repository is shut again
-            update.run("o/r")
-        self.assertFalse(os.path.exists(token_file))
-        self.assertEqual(self.status()["token"], "none")
-
-    def test_a_refused_or_malformed_token_or_a_link_is_reported_and_not_kept(self):
-        self.publish("v0.1.0")
-        PretendGitHub.private = True
+        with self.assertRaisesRegex(update.UpdateError, "private: on the Proxmox host, sh pve-template.sh token"):
+            update.install("o/r")
         token_file = update.ETC + "/github-token"
         with open(token_file, "w") as f:
             f.write("ghp_" + "b" * 36 + "\n")
-        self.ask()
         with self.assertRaisesRegex(update.UpdateError, "refused the saved token"):
-            update.run("o/r")
-        os.remove(token_file)
-        for junk in ("not a token", "short", "github_pat_aaaaaaaaaaaaaaaaaaaaaaaa;id"):
-            self.ask("github-token", junk)
-            with self.assertRaises(update.UpdateError):
-                update.run("o/r")
-            self.assertFalse(os.path.exists(token_file))
-            self.assertIn("was not saved", self.status()["message"])
-        os.symlink(update.ETC + "/update-repo", update.CONFIG_DIR + "/github-token")
-        self.assertEqual(update.take_token(), "That GitHub token was not saved: it doesn't look like one. ")
-        self.assertFalse(os.path.lexists(update.CONFIG_DIR + "/github-token"))
-        self.assertFalse(os.path.exists(token_file))
+            update.install("o/r")
+        with open(token_file, "w") as f:
+            f.write(GOOD_TOKEN + "\n")
+        update.install("o/r")
+        self.assertEqual(update.installed_version(), "v0.1.0")
+        self.assertNotIn(GOOD_TOKEN, " ".join(self.said))
+        self.assertEqual(PretendGitHub.leaks, [])  # the token went to the API only
 
     def test_repository_comes_from_roots_file(self):
         self.assertEqual(update.repository(), "o/r")
@@ -579,10 +543,10 @@ class Raven(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = self.tmp.name
-        raven.STATE, raven.SHARE, raven.SANE_D = d + "/state", d + "/share", d + "/sane.d"
+        raven.STATE, raven.SHARE, raven.PROFILES = d + "/state", d + "/share", d + "/profiles"
         raven.WORK = raven.STATE + "/raven"
         raven.TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "deploy", "raven")
-        for p in (raven.STATE, raven.SHARE, raven.SANE_D, d + "/bin"):
+        for p in (raven.STATE, raven.SHARE, raven.PROFILES, d + "/bin"):
             os.makedirs(p)
         with open(raven.SHARE + "/raven-backend", "w") as f:
             f.write("SANE 1.3.1, raven-driver test\n")

@@ -10,8 +10,9 @@ backend corrects scans with two profiles made here:
   colour fringes                  one scan of a text page per resolution
 
 The scanner takes one sheet at a time, so every scan is one press of a
-button. The profiles go to /etc/sane.d, where the backend finds them for
-every user, AirSane's included.
+button. The profiles go to this page's calibration folder; links in
+/etc/sane.d (made by the installer) are where the backend finds them for every
+user, AirSane's included.
 """
 import os
 import struct
@@ -23,7 +24,7 @@ import zlib
 
 STATE = os.environ.get("PRINTSERVER_STATE", "/var/lib/printserver")
 SHARE = os.environ.get("PRINTSERVER_SHARE", "/usr/local/share/printserver")
-SANE_D = os.environ.get("PRINTSERVER_SANE_D", "/etc/sane.d")
+PROFILES = os.path.join(STATE, "calibration")
 TOOLS = os.environ.get("PRINTSERVER_RAVEN_TOOLS") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "raven")
 WORK = os.path.join(STATE, "raven")
 USB_ID = "0638:3200"
@@ -40,11 +41,11 @@ class RavenError(Exception):
 
 
 def flat_file():
-    return os.path.join(SANE_D, "raven-compact-flatfield.txt")
+    return os.path.join(PROFILES, "raven-compact-flatfield.txt")
 
 
 def fringe_file():
-    return os.path.join(SANE_D, "raven-compact-fringe.txt")
+    return os.path.join(PROFILES, "raven-compact-fringe.txt")
 
 
 def backend_version():
