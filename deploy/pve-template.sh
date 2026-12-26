@@ -256,7 +256,15 @@ EOT
 	if [ "$changed" = yes ] && pct status "$ctid" | grep -q running; then
 		echo "Restart the container to use it: pct reboot $ctid"
 	fi
-	if [ -n "$(find "$dir" -uid +99999 -print -quit 2>/dev/null)" ]; then
+	if [ "$owner" -ge 100000 ]; then
+		cat <<EOT
+WARNING: it works, but the NAS takes this host for uid $owner, and ids from
+100000 up are the containers' own on this host: a process that got out of a
+container could match it. On the NAS, set the export's Maproot User (and not
+Mapall) to a user with an id below 100000, and make that user the owner of the
+folder and everything in it. No chown on this host is needed.
+EOT
+	elif [ -n "$(find "$dir" -uid +99999 -print -quit 2>/dev/null)" ]; then
 		echo "Files from before still belong to a container's uid. After the restart, once:"
 		echo "  chown -R $owner:$(stat -c %g "$dir") $dir     (refused? then change the owner on the NAS)"
 	fi

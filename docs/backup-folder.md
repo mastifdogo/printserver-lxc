@@ -40,6 +40,7 @@ below instead.) Do these in one go: between 1 and 4, backups may be refused.
 
 1. **On the NAS, once for all your servers:** set the share's **Maproot User
    and Group** to the NAS user that owns the folder, and empty **Mapall**.
+   That user's id must be below 100000.
    If the folder belongs to a container's id (100000 and up, e.g. from an
    earlier `chown 100990`), change its owner on the NAS to that user too,
    with everything in it.
@@ -88,7 +89,8 @@ Do this once for all your servers.
    **Networks** in the share's settings). Only the host mounts it; the
    containers never do.
 4. Let the Proxmox host's root in, and nobody else. Set the share's
-   **Maproot User/Group** to a NAS user that owns the dataset (TrueNAS: the
+   **Maproot User/Group** to a NAS user that owns the dataset and whose id is
+   below 100000 (ids above that are the containers' own on the host) (TrueNAS: the
    share's **Advanced Options**; plain Linux:
    `root_squash,anonuid=<uid>,anongid=<gid>`). That is the only user id to
    set, once for all your servers. Leave **Mapall** empty: it would let
