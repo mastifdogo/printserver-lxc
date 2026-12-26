@@ -299,8 +299,8 @@ after it moves them to their own user, `printserver` (990:990), by itself:
 - **Backups on the NAS**: pass the folder in again once, after the update
   (`pve-template.sh update` says so and prints the command):
   `sh pve-template.sh backup <ctid> <the NAS folder>` on the Proxmox host, then
-  `pct reboot <ctid>`. The NAS then sees only the Proxmox host. See
-  [docs/backup-folder.md](docs/backup-folder.md).
+  `pct reboot <ctid>`. The NAS then sees only the Proxmox host. Every step:
+  [moving an existing container](docs/backup-folder.md#moving-an-existing-container-to-this-setup).
 - The admin page's password and the one of CUPS's own pages are separate from
   then on ([Two passwords](#two-passwords)).
 

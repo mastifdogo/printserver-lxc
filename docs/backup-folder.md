@@ -27,10 +27,43 @@ root: nothing that runs as root writes to `/backup`.
 ## Coming from v0.7.0 or older
 
 Those wrote the backups as the container's root, and the folder was passed in
-directly, so the NAS saw the container's user ids. After the update, run step 4
-once with the same folder: it replaces the mount point, and prints a `chown`
-for the older backups. `sh pve-template.sh update <ctid>` says so too if it
-is still needed. (`pct config <ctid> | grep mp=/backup` shows your folder.)
+directly, so the NAS saw the container's user ids. After the update, follow
+the next section once. `sh pve-template.sh update <ctid>` says so too if it is
+still needed.
+
+## Moving an existing container to this setup
+
+For a container whose folder was passed in the old way:
+`pct config <ctid> | grep mp=` shows `/mnt/pve/...` in front of
+`,mp=/backup`, not `/run/nas-share/...`. (A new container: start at step 1
+below instead.) Do these in one go: between 1 and 4, backups may be refused.
+
+1. **On the NAS, once for all your servers:** set the share's **Maproot User
+   and Group** to the NAS user that owns the folder, and empty **Mapall**.
+   If the folder belongs to a container's id (100000 and up, e.g. from an
+   earlier `chown 100990`), change its owner on the NAS to that user too,
+   with everything in it.
+2. **On the Proxmox host, get the current script** (older copies do it the
+   old way). The token is a read-only GitHub token for this repository (not
+   needed while it is public: leave out the first line and that header):
+
+   ```sh
+   read -rs GITHUB_TOKEN && export GITHUB_TOKEN     # paste the token, then Enter
+   curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github.raw" \
+     -o pve-template.sh https://api.github.com/repos/mastifdogo/printserver-lxc/contents/deploy/pve-template.sh
+   ```
+
+3. **Pass the same folder in again.** It replaces the old mount point, and
+   changes nothing if the NAS refuses the host:
+
+   ```sh
+   sh pve-template.sh backup <ctid> /mnt/pve/nas/printserver
+   ```
+
+4. **Restart the container:** `pct reboot <ctid>`
+5. **If the script printed a `chown`, run it now, once.** It hands the older
+   files to the host's user. If it is refused, change the owner on the NAS.
+6. **Check it** (step 5 below).
 
 ## What you need
 
@@ -100,9 +133,8 @@ that a write arrives that way, and adds the mount point
 the container's **Resources** in the Proxmox web page. The service starts
 with the host, before the containers.
 
-**Already passed in the old way** (`mpN: /mnt/pve/nas/printserver,mp=/backup`)? Run
-the same two commands: the mount point is replaced. Then run the `chown` the
-script prints, once, so the older files belong to the host too.
+**Already passed in the old way** (`mpN: /mnt/pve/...,mp=/backup`)? See
+[Moving an existing container](#moving-an-existing-container-to-this-setup).
 
 **More than one Proxmox node:** the service is on the node you ran this on.
 After moving the container to another node, run it there too.
