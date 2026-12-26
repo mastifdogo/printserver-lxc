@@ -50,14 +50,17 @@ below instead.) Do these in one go: between 1 and 4, backups may be refused.
    ```sh
    read -rs GITHUB_TOKEN && export GITHUB_TOKEN     # paste the token, then Enter
    curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github.raw" \
-     -o pve-template.sh https://api.github.com/repos/mastifdogo/printserver-lxc/contents/deploy/pve-template.sh
+     -o printserver-pve.sh https://api.github.com/repos/mastifdogo/printserver-lxc/contents/deploy/pve-template.sh
    ```
+
+   Every app's script is called `pve-template.sh`, so it is saved here as
+   `printserver-pve.sh`: another app's script under the same name won't do.
 
 3. **Pass the same folder in again.** It replaces the old mount point, and
    changes nothing if the NAS refuses the host:
 
    ```sh
-   sh pve-template.sh backup <ctid> /mnt/pve/nas/printserver
+   sh printserver-pve.sh backup <ctid> /mnt/pve/nas/printserver
    ```
 
 4. **Restart the container:** `pct reboot <ctid>`
