@@ -165,7 +165,12 @@ add_share() {
 
 	if ! command -v bindfs >/dev/null 2>&1; then
 		echo "Installing bindfs on this host (a small Debian package)..."
-		{ apt-get install -y -q bindfs || { apt-get update -q && apt-get install -y -q bindfs; }; } >/dev/null || die "could not install bindfs: apt install bindfs"
+		# The update may fail and still do its job: without a subscription,
+		# Proxmox's enterprise repository refuses, Debian's doesn't.
+		if ! apt-get install -y -q bindfs >/dev/null 2>&1; then
+			apt-get update -q >/dev/null 2>&1 || true
+			apt-get install -y -q bindfs >/dev/null || die "could not install bindfs (nothing was changed). Try: apt update; apt install bindfs"
+		fi
 	fi
 
 	# This host's root must be able to write there itself: that is who the NAS sees.
