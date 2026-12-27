@@ -69,7 +69,8 @@ def load(path: str | None = None) -> OutsideAuth | None:
         if not c.get(k):
             raise ValueError(f"{path}: {k} is missing")
     try:
-        ipaddress.ip_address(c["GATEWAY_IP"])
+        # As Caddy writes it: FD00::0:1 would otherwise never match, and nothing would be checked.
+        gateway = str(ipaddress.ip_address(c["GATEWAY_IP"].removeprefix("::ffff:")))
     except ValueError:
         raise ValueError(f"{path}: GATEWAY_IP is not an IP address") from None
     issuer = c["ISSUER"].rstrip("/")
@@ -78,7 +79,7 @@ def load(path: str | None = None) -> OutsideAuth | None:
     # Keys cached an hour; an unknown key ID fetches them again at once.
     jwks = jwt.PyJWKClient(c.get("JWKS_URL") or f"{issuer}/.well-known/jwks.json",
                        cache_keys=True, lifespan=3600, timeout=10)
-    return OutsideAuth(c["GATEWAY_IP"].removeprefix("::ffff:"), issuer, c["AUDIENCE"], c["GROUP"], jwks)
+    return OutsideAuth(gateway, issuer, c["AUDIENCE"], c["GROUP"], jwks)
 
 
 def client_ip(remote_addr: str, headers) -> str:

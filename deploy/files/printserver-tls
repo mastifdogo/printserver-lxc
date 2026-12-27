@@ -38,6 +38,11 @@ ROOT_COPY=$CADDY_DIR/root.crt
 CADDY_HOME=/var/lib/caddy
 PKI=$CADDY_HOME/.local/share/caddy/pki/authorities/local
 MAX_NAMES=30
+# Caddy takes a whole new configuration from whoever reaches its admin address, and
+# by default that is any program in the container (127.0.0.1:2019), a print filter
+# included. A socket in a folder of the caddy user's own instead (RuntimeDirectory=
+# in caddy.service.d).
+ADMIN_SOCKET=/run/caddy-$APP/admin.sock
 # 30 days; no includeSubDomains, no preload. A rebuilt container has a new
 # root, and browsers refuse (not just warn) for this long until it is trusted.
 HSTS="max-age=2592000"
@@ -130,6 +135,8 @@ caddyfile() {
 # Written by $APP-tls from TLS_NAMES in $ENV_FILE. Do not edit: it is
 # rewritten whenever the names change ($APP-tls add-name / remove-name).
 {
+	# Only the caddy user can change the running configuration.
+	admin unix/$ADMIN_SOCKET
 	# Certificates from Caddy's own authority, created in this container.
 	local_certs
 	# Caddy runs as the caddy user and must not touch the system trust store.
@@ -227,7 +234,10 @@ write() {
 	[ "$(env_get TLS_NAMES)" = "$joined" ] || env_set TLS_NAMES "$joined"
 	if [ "$reload" = yes ] && [ "$changed" = yes ] && [ -d /run/systemd/system ] &&
 		systemctl is-active --quiet caddy 2>/dev/null; then
-		systemctl reload caddy || die "the configuration was written, but Caddy did not reload: journalctl -u caddy"
+		# One started before the socket existed listens elsewhere: only a restart moves it.
+		how=reload
+		[ -S "$ADMIN_SOCKET" ] || how=restart
+		systemctl $how caddy || die "the configuration was written, but Caddy did not $how: journalctl -u caddy"
 	fi
 }
 

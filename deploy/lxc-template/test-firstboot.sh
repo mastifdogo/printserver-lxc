@@ -78,6 +78,7 @@ name=$(chroot "$rootfs" printserver-tls names | head -n1)
 # unpacked image has no systemd to give the caddy user its port capability).
 chroot "$rootfs" setpriv --reuid=990 --regid=990 --clear-groups --no-new-privs env HOME=/var/lib/printserver/admin PRINTSERVER_ADDR=127.0.0.1:8080 /usr/local/sbin/printserver-admin serve &
 admin_pid=$!
+mkdir -p "$rootfs/run/caddy-printserver" # the unit's RuntimeDirectory=
 chroot "$rootfs" env HOME=/var/lib/caddy caddy run --config /etc/caddy/printserver/Caddyfile >/dev/null 2>&1 &
 caddy_pid=$!
 trap 'kill "$caddy_pid" 2>/dev/null || true; cleanup' EXIT

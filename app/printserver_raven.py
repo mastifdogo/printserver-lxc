@@ -250,7 +250,10 @@ def _remove(*paths):
 
 
 def _tool(name, args):
-    p = subprocess.run([sys.executable, os.path.join(TOOLS, name)] + args, capture_output=True, text=True, timeout=600)
+    try:
+        p = subprocess.run([sys.executable, os.path.join(TOOLS, name)] + args, capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        raise RavenError("%s did not finish in ten minutes." % name)
     text = (p.stdout + p.stderr).strip()
     if p.returncode != 0:
         raise RavenError(text.splitlines()[-1] if text else "%s failed" % name)

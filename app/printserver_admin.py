@@ -27,6 +27,7 @@ names that come from the browser are checked against patterns first.
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -79,7 +80,8 @@ C_ENV = dict(os.environ, LC_ALL="C", LANG="C")
 def run(args, timeout=30, stdin=None):
     """Runs a program; returns (exit status, stdout, stderr). Never raises."""
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, input=stdin, env=C_ENV)
+        p = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout,
+                           input=stdin, env=C_ENV)
         return p.returncode, p.stdout, p.stderr
     except FileNotFoundError:
         return 127, "", "%s is not installed" % args[0]
@@ -256,7 +258,8 @@ AVAHI_RE = re.compile(r'^=;([^;]*);(IPv4|IPv6);(.*);(_uscans?\._tcp);([^;]*);([^
 
 
 def avahi_unescape(text):
-    text = re.sub(r"\\(\d{3})", lambda m: chr(int(m.group(1))), text)
+    # Each backslash and three digits is one byte of UTF-8, so a letter such as é is two of them.
+    text = re.sub(r"(?:\\\d{3})+", lambda m: bytes(int(d) & 255 for d in m.group(0).split("\\")[1:]).decode("utf-8", "replace"), text)
     return re.sub(r"\\(.)", r"\1", text)
 
 
@@ -410,7 +413,7 @@ def backup_info():
     The backup itself runs in printserver-backup.service; this page only saves
     the settings and asks (backup-config/run-now)."""
     settings = backup.load_settings()
-    status = backup.read_status()
+    status = backup.current_status()
     requested = os.path.exists(os.path.join(backup.CONFIG_DIR, "run-now"))
     label = backup.where(settings)
     return {"settings": settings, "label": label, "status": status,
@@ -434,7 +437,11 @@ FIELD_NAMES = {"server": "server", "export": "export path", "directory": "folder
 def backup_list():
     settings = backup.load_settings() or {}
     if settings.get("folder"):
-        return backup.bf.list_backups(Path(settings["folder"]), settings.get("directory") or "", prefixes=[backup.PREFIX], limit=20)
+        try:
+            return backup.bf.list_backups(Path(settings["folder"]), settings.get("directory") or "",
+                                          prefixes=[backup.PREFIX], limit=20)
+        except OSError as e:  # the host's mount stopped, the NAS is off or refuses
+            raise Refused(backup.bf.explain(e, "Can't read the backup folder", os.getuid(), "The print server"))
     t = backup.target(settings)
     return [dict(b) for b in nfs.list_backups(t, prefixes=[backup.PREFIX], limit=20)]
 
@@ -455,6 +462,8 @@ def backup_download(name):
             return f.read()
     except FileNotFoundError:
         raise Refused("That folder holds no %s." % backup.ARCHIVE)
+    except OSError as e:
+        raise Refused(backup.bf.explain(e, "Can't read that backup", os.getuid(), "The print server"))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -490,7 +499,7 @@ def must(code_out_err, what):
 
 
 def checked_name(name):
-    if not NAME_RE.match(name or ""):
+    if not NAME_RE.fullmatch(name or ""):
         raise Refused("A printer's name is up to 63 letters, digits, '-', '_' or '.', with no spaces.")
     return name
 
@@ -499,9 +508,9 @@ def add_printer(body):
     name = checked_name(body.get("name", ""))
     uri = (body.get("uri") or "").strip()
     model = (body.get("model") or "").strip()
-    if not URI_RE.match(uri):
+    if not URI_RE.fullmatch(uri):
         raise Refused("That is not a printer address (it looks like usb://…, ipp://…, socket://…).")
-    if not MODEL_RE.match(model):
+    if not MODEL_RE.fullmatch(model):
         raise Refused("Choose a driver.")
     args = ["lpadmin", "-p", name, "-E", "-v", uri, "-m", model,
             "-o", "printer-is-shared=%s" % ("true" if body.get("shared", True) else "false")]
@@ -641,10 +650,16 @@ def api_token_name(authorization):
 # --- the web server ---------------------------------------------------------------
 
 class Sessions:
+    # Wrong passwords in five minutes: from one address, so that one device can't keep
+    # everyone else out, and from all of them together, for a guesser with many addresses.
+    WINDOW = 300
+    PER_ADDRESS = 10
+    TOTAL = 50
+
     def __init__(self):
         self.lock = threading.Lock()
         self.tokens = {}
-        self.failures = []
+        self.attempts = []  # (time, address)
 
     def new(self):
         token = secrets.token_urlsafe(32)
@@ -665,15 +680,29 @@ class Sessions:
             else:
                 self.tokens.pop(token, None)
 
-    def too_many_failures(self):
+    def attempt(self, address):
+        """Counts a password about to be checked, or None when there were too many. It counts
+        before the check, so that guesses sent all at once are limited too; attempt_ok takes
+        the right one back out."""
+        try:
+            ip = ipaddress.ip_address(address)
+            if ip.version == 6:  # one device can use any address in its /64
+                address = str(ipaddress.ip_network((ip, 64), strict=False))
+        except ValueError:
+            pass
         with self.lock:
             now = time.time()
-            self.failures = [t for t in self.failures if t > now - 300]
-            return len(self.failures) >= 10
+            self.attempts = [a for a in self.attempts if a[0] > now - self.WINDOW]
+            if len(self.attempts) >= self.TOTAL or sum(a[1] == address for a in self.attempts) >= self.PER_ADDRESS:
+                return None
+            entry = (now, address)
+            self.attempts.append(entry)
+            return entry
 
-    def failed(self):
+    def attempt_ok(self, entry):
         with self.lock:
-            self.failures.append(time.time())
+            if entry in self.attempts:
+                self.attempts.remove(entry)
 
 
 SESSIONS = Sessions()
@@ -701,12 +730,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
         for k, v in extra:
             self.send_header(k, v)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def send_json(self, data, status=200, extra=()):
         self.send_body(status, json.dumps(data).encode(), "application/json", extra)
+
+    def close_unless_read(self):
+        """A request's body that is never read would be taken for the next request on the
+        same connection. Caddy shares its connections between clients, so someone could
+        hide a request of their own in one, with any X-Forwarded-For. So: a request with a
+        body ends the connection, unless do_POST reads it."""
+        if self.headers.get("Transfer-Encoding") or (self.headers.get("Content-Length") or "0").strip() != "0":
+            self.close_connection = True
 
     def token(self):
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -749,6 +788,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
+        self.close_unless_read()
         if self.refuse_outside():
             return
         url = urlparse(self.path)
@@ -805,6 +845,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Not found."}, 404)
         except (Refused, backup.BackupError, backup.bf.FolderError, nfs.NfsError) as e:
             self.send_json({"error": str(e)}, 400)
+        except (ConnectionError, TimeoutError):
+            raise  # the browser is gone
+        except OSError as e:
+            self.send_json({"error": "That failed on the server: %s." % (e.strerror or e)}, 500)
 
     do_HEAD = do_GET
 
@@ -817,26 +861,30 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(200, f.read(), TYPES.get(os.path.splitext(full)[1], "application/octet-stream"))
 
     def do_POST(self):
+        keep = not self.close_connection
+        self.close_unless_read()
         if self.refuse_outside():
-            self.close_connection = True   # the body was not read
             return
         url = urlparse(self.path)
         if api_token_name(self.headers.get("Authorization")) is not None:
-            self.close_connection = True   # the body was not read
             return self.send_json({"error": "API tokens can only read."}, 403)
         # A page on another site must not be able to post here with the admin's cookie.
         origin = self.headers.get("Origin")
         if origin and urlparse(origin).netloc != (self.headers.get("Host") or ""):
             return self.send_json({"error": "Cross-site request refused."}, 403)
+        if self.headers.get("Transfer-Encoding"):
+            return self.send_json({"error": "Send the request with a Content-Length."}, 411)
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
         if length < 0 or length > 65536:
-            self.close_connection = True
             return self.send_json({"error": "Request too large."}, 413)
+        data = self.rfile.read(length)
+        if keep and len(data) == length:
+            self.close_connection = False
         try:
-            body = json.loads(self.rfile.read(length) or b"{}")
+            body = json.loads(data or b"{}")
             if not isinstance(body, dict):
                 raise ValueError
         except ValueError:
@@ -854,16 +902,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(self.change(url.path, body) or {"ok": True})
         except (Refused, raven.RavenError, backup.BackupError, backup.bf.FolderError, nfs.NfsError) as e:
             self.send_json({"error": str(e)}, 400)
+        except (ConnectionError, TimeoutError):
+            raise  # the browser is gone
+        except OSError as e:
+            self.send_json({"error": "That failed on the server: %s." % (e.strerror or e)}, 500)
+
+    def try_password(self, password, stored):
+        """True or False; None when this address (or all together) guessed wrong too often."""
+        entry = SESSIONS.attempt(outside_auth.client_ip(self.client_address[0], self.headers))
+        if entry is None:
+            self.send_json({"error": "Too many wrong passwords. Wait five minutes."}, 429)
+            return None
+        if check_password(password, stored):
+            SESSIONS.attempt_ok(entry)
+            return True
+        return False
 
     def login(self, body):
-        if SESSIONS.too_many_failures():
-            return self.send_json({"error": "Too many wrong passwords. Wait five minutes."}, 429)
         stored = stored_hash()
         if not stored:
             return self.send_json({"error": "No admin password is set. On the Proxmox host: "
                                             "pct exec <ctid> -- printserver-admin reset-password"}, 503)
-        if not check_password(str(body.get("password") or ""), stored):
-            SESSIONS.failed()
+        right = self.try_password(str(body.get("password") or ""), stored)
+        if right is None:
+            return
+        if not right:
             time.sleep(1)
             return self.send_json({"error": "Wrong password."}, 401)
         self.send_json({"ok": True, "must_change": os.path.exists(MUST_CHANGE)},
@@ -871,7 +934,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def change_password(self, body):
         """Every other session ends; this browser stays signed in."""
-        if not check_password(str(body.get("current") or ""), stored_hash()):
+        right = self.try_password(str(body.get("current") or ""), stored_hash())
+        if right is None:
+            return
+        if not right:
             return self.send_json({"error": "The current password is wrong."}, 400)
         try:
             set_password(str(body.get("new") or ""))

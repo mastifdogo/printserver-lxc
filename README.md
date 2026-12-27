@@ -155,6 +155,9 @@ pct exec <ctid> -- printserver-admin reset-password
 
 Signing in on the page with it asks you to choose your own again.
 
+After 10 wrong passwords from one device (or 50 from all of them) in five
+minutes, the page takes no more from it until those five minutes are over.
+
 ## HTTPS
 
 The admin page is reached over HTTPS the same way as DMS, Ledger and
@@ -195,6 +198,10 @@ lease, Tailscale's `100.x`) is added when Caddy next starts. By hand:
 `printserver-tls names`, `printserver-tls add-name NAME`,
 `printserver-tls remove-name NAME` (kept in `TLS_NAMES` in
 `/etc/printserver/printserver.env`).
+
+Caddy's own admin interface is a socket only the `caddy` user can open
+(`/run/caddy-printserver/admin.sock`), not its default `127.0.0.1:2019`, which
+any program in the container could use to rewrite its configuration.
 
 Caddy renews the certificates by itself (the root lasts 10 years). Backups
 never hold the CA's key, so a container rebuilt from the template has a new

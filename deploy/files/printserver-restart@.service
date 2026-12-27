@@ -3,6 +3,10 @@
 # never read; the service's name comes from this unit's own, which only root sets.
 [Unit]
 Description=Print server: restart %i for the admin page
+# systemd's own limit (5 starts in 10 seconds) also stops the .path unit for good:
+# a few quick restarts from the page, and it could restart nothing until a reboot.
+StartLimitIntervalSec=10
+StartLimitBurst=30
 
 [Service]
 Type=oneshot

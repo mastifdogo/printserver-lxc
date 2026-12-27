@@ -231,6 +231,7 @@ systemctl enable $restarts printserver-firstboot.service printserver-admin.servi
 tls_new=no
 if [ -d /run/systemd/system ] && command -v caddy >/dev/null 2>&1; then
 	[ -s /etc/caddy/printserver/Caddyfile ] || tls_new=yes
+	systemctl daemon-reload # setup may restart Caddy, which needs its new drop-in
 	if out=$(/usr/local/sbin/printserver-tls setup 2>&1); then
 		echo "$out" | sed 's/^/printserver install: /'
 	else
