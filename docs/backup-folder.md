@@ -177,6 +177,9 @@ ls /mnt/pve/nas/printserver/printserver
 - **The NAS is off or unreachable:** the backup fails and says so (it never
   falls back to writing somewhere else). It works again on its own once the
   NAS is back; if the folder stays empty, `pct reboot <ctid>`.
+- **"Transport endpoint is not connected":** the host's mount of the folder
+  stopped. On the Proxmox host: `systemctl restart nas-share-<ctid>-backup`,
+  then `pct reboot <ctid>`.
 
 ## Restore
 

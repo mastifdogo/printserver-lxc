@@ -1,6 +1,7 @@
 """Backups of the printer setup to an NFS export (printserver_backup.py), the
 admin page's Settings → Backups, and the updater's copy before an update,
 against the fake NFS server."""
+import errno
 import http.server
 import io
 import json
@@ -275,6 +276,15 @@ class BackupFolder(Page):
     def test_not_a_mount_is_never_used(self):
         with mock.patch.dict(os.environ, {"BACKUP_DIR_MOUNT_CHECK": ""}):
             self.assertIsNone(backup.load_settings())
+
+    def test_a_broken_mount_is_still_the_folder(self):
+        gone = OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN))
+        with mock.patch.dict(os.environ, {"BACKUP_DIR_MOUNT_CHECK": ""}), mock.patch.object(backup.bf.os, "stat", side_effect=gone):
+            self.assertEqual(str(backup.bf.mounted()), os.path.realpath(self.folder))
+        with mock.patch.object(backup.bf.Path, "mkdir", side_effect=gone):
+            ok, message, _ = backup.bf.test(backup.bf.mounted(), "printserver")
+        self.assertFalse(ok)
+        self.assertIn("systemctl restart nas-share-", message)
 
     def test_backups_go_there_with_nothing_set(self):
         settings = backup.load_settings()

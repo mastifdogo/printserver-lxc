@@ -17,6 +17,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import stat
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,11 +33,19 @@ class FolderError(Exception):
 
 
 def mounted(env: os._Environ | dict | None = None) -> Path | None:
-    """The backup folder, or None when there is none (missing, or not a mount point)."""
+    """The backup folder, or None when there is none (missing, or not a mount point).
+
+    One that is there but can't be opened (the host's mount stopped, the NAS
+    refuses) is still the backup folder: the backup then fails and says why,
+    rather than quietly going to the NFS export instead.
+    """
     env = os.environ if env is None else env
     p = Path(env.get("BACKUP_DIR") or DEFAULT_DIR).resolve()
-    if not p.is_dir():
-        return None
+    try:
+        if not stat.S_ISDIR(os.stat(p).st_mode):
+            return None
+    except OSError as exc:
+        return None if exc.errno in (errno.ENOENT, errno.ENOTDIR) else p
     if env.get("BACKUP_DIR_MOUNT_CHECK") == "0" or os.path.ismount(p):
         return p
     return None
@@ -55,6 +64,9 @@ def _hint(exc: OSError, uid: int, app: str) -> str:
         return (" On the Proxmox host, pass the folder in again: sh pve-template.sh backup <ctid> <the folder on "
                 f"the NAS>. In the container it then belongs to {app}'s user (uid {uid}), and the NAS sees only the "
                 "Proxmox host. Also check the mount point isn't read-only (pct config <ctid>).")
+    if exc.errno == errno.ENOTCONN:
+        return (" The Proxmox host's mount of the folder stopped. On the Proxmox host: systemctl restart "
+                "nas-share-<ctid>-backup, then pct reboot <ctid>.")
     if exc.errno == errno.ENOSPC:
         return " The NAS is full."
     if exc.errno in (errno.EIO, errno.ESTALE, errno.ETIMEDOUT):
