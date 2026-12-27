@@ -122,6 +122,22 @@ give_token() {
 	echo "Saved the token in container $ctid. Start it, then: sh $0 update $ctid"
 }
 
+# Says how to let this host's root into $dir on the NAS, and stops.
+no_access() {
+	cat >&2 <<EOT
+This host itself can't $* $dir.
+On the NAS, let Proxmox's root in: set the export's Maproot User and Group to
+the NAS user that owns the folder (TrueNAS: Shares -> NFS -> the export ->
+Advanced; plain Linux: root_squash,anonuid=<uid>,anongid=<gid>). Not Mapall:
+that would let every uid in, the containers' too.
+The folder belongs to uid $(stat -c %u "$dir") now. If that is a container's (100000 and
+up), first change the owner on the NAS, of the folder and everything in it.
+  chown -R <that user> <the folder, as the NAS names it>     (in the NAS's shell)
+Then run this again.
+EOT
+	die "nothing was changed"
+}
+
 # A folder on the NAS, passed into the container read-write at <path>: /backup
 # for backups, or any other (DMS's documents at /data). The folder is usually
 # inside an NFS share the Proxmox host mounts under Datacenter -> Storage ->
@@ -145,6 +161,8 @@ add_share() {
 	printf '%s' "$at" | grep -Eqx '(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+' || die "$at is not a usable path in the container"
 	pct config "$ctid" >/dev/null 2>&1 || die "there is no container $ctid"
 	[ -d "$dir" ] || die "$dir is not a folder on this host (add the NFS share under Datacenter -> Storage first; it appears in /mnt/pve/<id>; then make a folder in it: mkdir -p /mnt/pve/<id>/$APP)"
+	# There, but closed to this host: the NAS lets its root in as someone else.
+	(cd "$dir") 2>/dev/null || no_access open
 	dir=$(cd "$dir" && pwd -P)
 	printf '%s' "$dir" | grep -Eqx '(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+' || die "$dir: use a folder whose path has only letters, digits, _ . and -"
 	case $dir/ in "$SHARES"/*) die "$dir is already a passed-in folder; give the folder on the NAS itself" ;; esac
@@ -176,17 +194,7 @@ add_share() {
 	# This host's root must be able to write there itself: that is who the NAS sees.
 	probe=.pve-template-write-test.$$
 	if ! (: >"$dir/$probe") 2>/dev/null; then
-		cat >&2 <<EOT
-This host itself can't write to $dir.
-On the NAS, let Proxmox's root in: set the export's Maproot User and Group to
-the NAS user that owns the folder (TrueNAS: Shares -> NFS -> the export ->
-Advanced; plain Linux: root_squash,anonuid=<uid>,anongid=<gid>). Not Mapall:
-that would let every uid in, the containers' too.
-The folder belongs to uid $(stat -c %u "$dir") now. If that is a container's (100000 and
-up), first change the owner on the NAS, of the folder and everything in it.
-Then run this again.
-EOT
-		die "nothing was changed"
+		no_access write to
 	fi
 	rm -f "$dir/$probe"
 	# Nobody but the owner's side: a container's uid on this host gets nothing.
