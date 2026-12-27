@@ -39,11 +39,10 @@ For a container whose folder was passed in the old way:
 below instead.) Do these in one go: between 1 and 4, backups may be refused.
 
 1. **On the NAS, once for all your servers:** set the share's **Maproot User
-   and Group** to the NAS user that owns the folder, and empty **Mapall**.
-   That user's id must be below 100000.
-   If the folder belongs to a container's id (100000 and up, e.g. from an
-   earlier `chown 100990`), change its owner on the NAS to that user too,
-   with everything in it.
+   and Group** to a NAS user that may write in the share, and empty
+   **Mapall**. That user's id must be below 100000. No `chown` is needed on
+   the NAS: step 3 makes a new folder, which belongs to that user from the
+   start.
 2. **On the Proxmox host, get the current script** (older copies do it the
    old way). The token is a read-only GitHub token for this repository (not
    needed while it is public: leave out the first line and that header):
@@ -57,17 +56,19 @@ below instead.) Do these in one go: between 1 and 4, backups may be refused.
    Every app's script is called `pve-template.sh`, so it is saved here as
    `printserver-pve.sh`: another app's script under the same name won't do.
 
-3. **Pass the same folder in again.** It replaces the old mount point, and
+3. **Make a new folder and pass it in.** It replaces the old mount point, and
    changes nothing if the NAS refuses the host:
 
    ```sh
-   sh printserver-pve.sh backup <ctid> /mnt/pve/nas/printserver
+   mkdir /mnt/pve/nas/printserver-backup
+   sh printserver-pve.sh backup <ctid> /mnt/pve/nas/printserver-backup
    ```
 
+   The older backups stay in the old folder on the NAS. Wherever the steps
+   below say `/mnt/pve/nas/printserver`, read `/mnt/pve/nas/printserver-backup`.
+
 4. **Restart the container:** `pct reboot <ctid>`
-5. **If the script printed a `chown`, run it now, once.** It hands the older
-   files to the host's user. If it is refused, change the owner on the NAS.
-6. **Check it** (step 5 below).
+5. **Check it** (step 5 below).
 
 ## What you need
 

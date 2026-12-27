@@ -126,13 +126,16 @@ give_token() {
 no_access() {
 	cat >&2 <<EOT
 This host itself can't $* $dir.
-On the NAS, let Proxmox's root in: set the export's Maproot User and Group to
-the NAS user that owns the folder (TrueNAS: Shares -> NFS -> the export ->
-Advanced; plain Linux: root_squash,anonuid=<uid>,anongid=<gid>). Not Mapall:
-that would let every uid in, the containers' too.
-The folder belongs to uid $(stat -c %u "$dir") now. If that is a container's (100000 and
-up), first change the owner on the NAS, of the folder and everything in it.
-  chown -R <that user> <the folder, as the NAS names it>     (in the NAS's shell)
+It belongs to uid $(stat -c %u "$dir"), and the NAS takes this host for someone else.
+Simplest, with nothing to change on the NAS: a new folder, which belongs to the
+right user from the start:
+  mkdir $(dirname "$dir")/$APP-new
+and give that one instead. What is in the old folder stays there.
+If that mkdir is refused too, let Proxmox's root in on the NAS: set the export's
+Maproot User and Group to a NAS user that may write there, with an id below
+100000 (TrueNAS: Shares -> NFS -> the export -> Advanced; plain Linux:
+root_squash,anonuid=<uid>,anongid=<gid>). Not Mapall: that would let every uid
+in, the containers' too.
 Then run this again.
 EOT
 	die "nothing was changed"
