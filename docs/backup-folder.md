@@ -175,6 +175,11 @@ ls /mnt/pve/nas/printserver/printserver
 - **/backup must be a mount.** An empty `/backup` folder on the container's
   own disk is ignored, so a missing mount never fills the container with
   "backups" that would be lost with it.
+- **You can't see the backups from your desktop (SMB):** the folder is closed
+  to everyone but its owner and group. On the NAS, add your own user to the
+  group of the Maproot user, and sign in to the share again. Backups made
+  through a mount from before 28 December 2026 may stay unreadable: run
+  `pve-template.sh backup` again with the current script, then `pct reboot`.
 - **The NAS is off or unreachable:** the backup fails and says so (it never
   falls back to writing somewhere else). It works again on its own once the
   NAS is back; if the folder stays empty, `pct reboot <ctid>`.

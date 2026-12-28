@@ -227,7 +227,9 @@ ExecStartPre=/bin/sh -c 'i=0; until mountpoint -q $top && test -d $dir; do i=\$\
 ExecStartPre=-/bin/umount -l $view
 ExecStartPre=/bin/mkdir -p -m 0700 $SHARES
 ExecStartPre=/bin/mkdir -p $view
-ExecStart=$(command -v bindfs) --force-user=$host_uid --force-group=$host_uid --create-as-mounter --chown-ignore --chgrp-ignore $dir $view
+# g+rD: the folder's group on the NAS may read what the app writes (e.g. to see
+# the backups from a desktop over SMB); the container's own rights don't change.
+ExecStart=$(command -v bindfs) --force-user=$host_uid --force-group=$host_uid --create-as-mounter --create-with-perms=g+rD --chown-ignore --chgrp-ignore $dir $view
 ExecStopPost=-/bin/umount -l $view
 # Gone when the share is: the container then refuses to start rather than
 # write to this host's disk.
