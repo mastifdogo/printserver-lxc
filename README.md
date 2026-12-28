@@ -155,6 +155,9 @@ pct exec <ctid> -- printserver-admin reset-password
 
 Signing in on the page with it asks you to choose your own again.
 
+The user `admin` can't sign in over SSH: it is only for CUPS's pages. For a
+shell, use `pct enter <ctid>` on the Proxmox host.
+
 After 10 wrong passwords from one device (or 50 from all of them) in five
 minutes, the page takes no more from it until those five minutes are over.
 

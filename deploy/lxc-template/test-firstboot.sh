@@ -37,6 +37,7 @@ chroot "$rootfs" sh -euc '
 	for f in initial-password admin.hash must-change-password; do [ "$(stat -c "%a %u:%g" $own/$f)" = "600 990:990" ]; done
 	[ ! -e /root/printserver-admin-password ] && [ ! -e /etc/printserver/admin.hash ]
 	[ -s /etc/ssh/ssh_host_ed25519_key ]
+	mkdir -p /run/sshd && sshd -T | grep -qx "denyusers admin"   # the CUPS login does not open SSH
 	grep -q "Admin page: https" /etc/motd && grep -q "$own/initial-password" /etc/motd
 	grep -q "https://\\\\4/" /etc/issue
 	! ls /etc/systemd/system/printserver-update* 2>/dev/null   # nothing in here can start an update

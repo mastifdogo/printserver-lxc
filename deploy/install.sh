@@ -161,6 +161,14 @@ install -d /etc/systemd/system/airsaned.service.d
 install -m 0644 "$dep/files/airsaned-stop.conf" /etc/systemd/system/airsaned.service.d/stop.conf
 install -m 0644 "$dep/files/tailscaled-needs-tun.conf" /etc/systemd/system/tailscaled.service.d/needs-tun.conf
 
+# The CUPS login (user admin) can't sign in over SSH.
+install -d /etc/ssh/sshd_config.d
+install -m 0644 "$dep/files/sshd-printserver.conf" /etc/ssh/sshd_config.d/printserver.conf
+if [ -d /run/systemd/system ]; then
+	# (sshd reads it again; connections that are open stay.)
+	systemctl try-reload-or-restart ssh.service || log "WARNING: SSH was not reloaded: run  systemctl restart ssh"
+fi
+
 # ipp-usb puts driverless USB devices on the network, not only on localhost.
 if [ -f /etc/ipp-usb/ipp-usb.conf ]; then
 	sed -i 's/^\([[:space:]]*interface[[:space:]]*=\).*/\1 all/' /etc/ipp-usb/ipp-usb.conf

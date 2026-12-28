@@ -146,6 +146,10 @@ class Units(unittest.TestCase):
             for key, value in (("NoNewPrivileges", "yes"), ("ProtectSystem", "strict"), ("ProtectHome", "yes")):
                 self.assertEqual(u.one(key), value, name)
 
+    def test_the_cups_login_does_not_open_ssh(self):
+        self.assertIn("\nDenyUsers admin\n", read(os.path.join(FILES, "sshd-printserver.conf")))
+        self.assertIn("sshd-printserver.conf\" /etc/ssh/sshd_config.d/printserver.conf\n", read(os.path.join(REPO, "deploy/install.sh")))
+
     def test_only_caddy_can_reconfigure_caddy(self):
         """Its default admin address, 127.0.0.1:2019, would let any program in here do it."""
         tls = read(os.path.join(REPO, "deploy/files/printserver-tls"))
