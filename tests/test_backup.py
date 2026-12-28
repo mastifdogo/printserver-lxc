@@ -287,8 +287,7 @@ class BackupFolder(Page):
         self.addCleanup(env.stop)
 
     def made(self):
-        d = os.path.join(self.folder, "printserver")
-        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+        return sorted(os.listdir(self.folder))
 
     def test_not_a_mount_is_never_used(self):
         with mock.patch.dict(os.environ, {"BACKUP_DIR_MOUNT_CHECK": ""}):
@@ -313,7 +312,7 @@ class BackupFolder(Page):
     def test_backups_go_there_with_nothing_set(self):
         settings = backup.load_settings()
         self.assertEqual(settings["folder"], os.path.realpath(self.folder))
-        old = os.path.join(self.folder, "printserver", "printserver-2020-01-01_00-00-00+0000")
+        old = os.path.join(self.folder, "printserver-2020-01-01_00-00-00+0000")
         os.makedirs(old)
         write(backup.CONFIG_DIR + "/run-now", "")
         backup.run()
@@ -321,11 +320,11 @@ class BackupFolder(Page):
         self.assertEqual(status["state"], "ok", status)
         [folder] = self.made()
         self.assertNotEqual(folder, os.path.basename(old))  # older than the days kept: removed
-        with tarfile.open(os.path.join(self.folder, "printserver", folder, backup.ARCHIVE)) as t:
+        with tarfile.open(os.path.join(self.folder, folder, backup.ARCHIVE)) as t:
             self.assertIn("etc/cups/printers.conf", t.getnames())
         self.assertEqual(self.backups(), [])  # nothing on the NFS export
         info = self.call("/api/state")[1]["backup"]
-        self.assertEqual(info["label"], os.path.join(os.path.realpath(self.folder), "printserver"))
+        self.assertEqual(info["label"], os.path.realpath(self.folder))
         backups = self.call("/api/backup/list")[1]["backups"]
         self.assertEqual([b["name"] for b in backups], [folder])
         code, _, data = self.call("/api/backup/download?name=" + urllib.parse.quote(folder, safe=""), raw=True)
@@ -338,8 +337,8 @@ class BackupFolder(Page):
         self.assertEqual(self.call("/api/backup/settings", {"directory": "print/nightly", "keep_days": 5})[0], 200)
         with open(backup.SETTINGS) as f:
             saved = json.load(f)
-        self.assertEqual(saved, dict(self.settings, directory="print/nightly", keep_days=5))
-        self.assertEqual(self.call("/api/backup/settings", {"directory": "../out", "keep_days": 5})[0], 400)
+        self.assertEqual(saved, dict(self.settings, keep_days=5))
+        self.assertEqual(self.call("/api/backup/settings", {"keep_days": 0})[0], 400)
         code, body = self.call("/api/backup/test", {"directory": "printserver"})
         self.assertTrue(body["ok"], body)
         self.assertIn("is writable", body["message"])

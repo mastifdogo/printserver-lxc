@@ -983,7 +983,7 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ["backup", "clear"]:
             backup.clear_settings()
         elif parts == ["backup", "test"] and backup.bf.mounted():
-            ok, message, _ = backup.bf.test(backup.bf.mounted(), str(body.get("directory") or "").strip(),
+            ok, message, _ = backup.bf.test(backup.bf.mounted(), "",
                                             uid=os.getuid(), app="The print server")
             return {"ok": ok, "message": message}
         elif parts == ["backup", "test"]:

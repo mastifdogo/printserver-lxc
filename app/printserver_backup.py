@@ -112,15 +112,15 @@ def now_iso():
 
 # --- settings ------------------------------------------------------------------------
 
-FOLDER_DEFAULTS = {"directory": "printserver", "keep_days": 30}
+FOLDER_DEFAULTS = {"keep_days": 30}
 
 
 def load_settings():
     """The settings as a dict, or None when there is nowhere to back up to.
 
     While the backup folder is mounted: its path as "folder" (found, never
-    saved), with the saved folder inside it and days to keep. Otherwise the
-    saved NFS export, if one is set."""
+    saved), with the saved days to keep; backups go straight into it, so
+    "directory" is empty. Otherwise the saved NFS export, if one is set."""
     try:
         with open(SETTINGS) as f:
             data = json.load(f)
@@ -131,7 +131,7 @@ def load_settings():
     if root is not None:
         out = dict(FOLDER_DEFAULTS)
         out.update({k: v for k, v in (data or {}).items() if k != "folder"})
-        out["folder"] = str(root)
+        out.update(folder=str(root), directory="")
         return out
     return data if data and data.get("server") else None
 
@@ -174,15 +174,15 @@ def target(settings):
 
 
 def save_folder_settings(form):
-    """The form while the backup folder is mounted: only the folder inside it and the days to keep.
+    """The form while the backup folder is mounted: only the days to keep.
     The saved NFS export is kept as it is, for when the backup folder goes away."""
-    t, errors = nfs.check_target("nas", "/export", str(form.get("directory") or "").strip(), 990, 990, form.get("keep_days", 30))
-    errors = {k: v for k, v in errors.items() if k in ("directory", "keep_days")}
+    t, errors = nfs.check_target("nas", "/export", "", 990, 990, form.get("keep_days", 30))
+    errors = {k: v for k, v in errors.items() if k == "keep_days"}
     if errors:
         return None, errors
     settings = saved_settings()
     settings.pop("folder", None)
-    settings.update(directory=t.directory, keep_days=t.keep_days)
+    settings.update(keep_days=t.keep_days)
     _write(settings)
     return settings, {}
 

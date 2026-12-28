@@ -263,18 +263,17 @@ let backupFolder = '';
 function backupLabel() {
   const f = backupForm();
   const sub = f.directory ? '/' + f.directory.replace(/^\/+/, '') : '';
-  $('backup-label').textContent = backupFolder ? backupFolder + sub : (f.server || 'server') + ':' + (f.export || '/export') + sub;
+  $('backup-label').textContent = backupFolder ? backupFolder : (f.server || 'server') + ':' + (f.export || '/export') + sub;
 }
 function renderBackup(b) {
   if (!b) return;
-  // The backup folder the Proxmox host passes in (/backup): only the folder inside it and the days count.
+  // The backup folder the Proxmox host passes in (/backup): only the days count.
   backupFolder = (b.settings && b.settings.folder) || '';
   for (const el of document.querySelectorAll('#backups .nfs-only')) el.hidden = !!backupFolder;
   for (const id of ['backup-server', 'backup-export']) $(id).required = !backupFolder;
   $('backup-folder-note').hidden = !backupFolder;
   $('backup-folder-none').hidden = !!backupFolder;
   $('backup-folder-path').textContent = backupFolder || '/backup';
-  $('backup-directory-label').textContent = backupFolder ? 'Folder inside it' : 'Folder in the export';
   if (!backupFilled && b.settings) {
     for (const [k, id] of Object.entries(BACKUP_FIELDS)) if (b.settings[k] != null) $(id).value = b.settings[k];
     backupFilled = true;

@@ -318,10 +318,11 @@ after it moves them to their own user, `printserver` (990:990), by itself:
 
 **The way to set them up:** on the Proxmox host, pass a folder on the NAS
 into the container at `/backup`, and the print server writes its backups
-there as plain files:
+straight into it as plain files:
 
 ```sh
-sh pve-template.sh backup <ctid> /mnt/pve/nas/printserver
+mkdir /mnt/pve/nas/printserv-server                        # a folder for this server on the mounted share
+sh printserver-pve.sh backup <ctid> /mnt/pve/nas/printserv-server   # this repository's deploy/pve-template.sh
 pct reboot <ctid>
 ```
 
