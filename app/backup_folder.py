@@ -78,6 +78,11 @@ def _fail(exc: OSError, what: str, uid: int, app: str) -> FolderError:
     return FolderError(f"{what}: {exc.strerror or exc}{_hint(exc, uid, app)}")
 
 
+def explain(exc: OSError, what: str, uid: int, app: str) -> str:
+    """what went wrong while reading the folder, with what to do about it."""
+    return str(_fail(exc, what, uid, app))
+
+
 def test(root: Path, directory: str, uid: int = os.getuid(), app: str = "The app") -> tuple[bool, str, int | None]:
     """Checks the folder can be written; (ok, sentence, free bytes)."""
     try:

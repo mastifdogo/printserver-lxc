@@ -4,6 +4,7 @@ root (printserver_setup.py), CUPS's policy, and pve-template.sh's update."""
 import glob
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -144,6 +145,18 @@ class Units(unittest.TestCase):
             u = Unit(name)
             for key, value in (("NoNewPrivileges", "yes"), ("ProtectSystem", "strict"), ("ProtectHome", "yes")):
                 self.assertEqual(u.one(key), value, name)
+
+    def test_the_cups_login_does_not_open_ssh(self):
+        self.assertIn("\nDenyUsers admin\n", read(os.path.join(FILES, "sshd-printserver.conf")))
+        self.assertIn("sshd-printserver.conf\" /etc/ssh/sshd_config.d/printserver.conf\n", read(os.path.join(REPO, "deploy/install.sh")))
+
+    def test_only_caddy_can_reconfigure_caddy(self):
+        """Its default admin address, 127.0.0.1:2019, would let any program in here do it."""
+        tls = read(os.path.join(REPO, "deploy/files/printserver-tls"))
+        self.assertIn("ADMIN_SOCKET=/run/caddy-$APP/admin.sock\n", tls)
+        self.assertIn("\n\tadmin unix/$ADMIN_SOCKET\n", tls)
+        u = Unit("caddy-printserver.conf")
+        self.assertEqual((u.one("RuntimeDirectory"), u.one("RuntimeDirectoryMode")), ("caddy-printserver", "0700"))
 
     def test_nothing_in_the_container_starts_an_update(self):
         self.assertEqual(glob.glob(FILES + "/printserver-update*"), [])
@@ -305,6 +318,22 @@ esac
         self.assertIn("backup 105 %s && pct reboot 105\n" % self.nas, p.stdout)
         # Passed in through the host's own mount: nothing left to do.
         self.assertNotIn("old way", self.call("update", "105", FOLDER="/run/nas-share/105-backup").stdout)
+
+    def test_the_token_is_not_written_through_a_link(self):
+        """A stopped container's own files decide where /etc leads."""
+        root = "/var/lib/lxc/999999105/rootfs"
+        os.makedirs(root)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root))
+        os.makedirs(self.dir + "/host-etc")
+        os.symlink(self.dir + "/host-etc", root + "/etc")
+        p = self.call("token", "999999105", STATUS="stopped", GITHUB_TOKEN="ghp_" + "a" * 36)
+        self.assertIn("could not write the token", p.stderr)
+        self.assertEqual(os.listdir(self.dir + "/host-etc"), [])
+        os.remove(root + "/etc")
+        os.makedirs(root + "/etc")
+        p = self.call("token", "999999105", STATUS="stopped", GITHUB_TOKEN="ghp_" + "a" * 36)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(os.stat(root + "/etc/printserver/github-token").st_mode & 0o777, 0o600)
 
     def test_failures(self):
         self.assertIn("did not go through", self.call("update", "105", FAIL="1").stderr)

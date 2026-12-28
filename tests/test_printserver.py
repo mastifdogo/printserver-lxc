@@ -77,6 +77,10 @@ class Parsing(unittest.TestCase):
         self.assertEqual(admin.parse_avahi_uscan(text, {"192.168.1.50"})[0]["tailscale"], "")
         self.assertEqual(admin.parse_avahi_uscan("", {"192.168.1.50"}), [])
 
+    def test_names_beyond_ascii(self):
+        self.assertEqual(admin.avahi_unescape(r"B\195\188ro\032\226\128\147\0321\.2"), "Büro – 1.2")
+        self.assertEqual(admin.run([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'a\\xffb')"])[1], "a\ufffdb")
+
     def test_names_and_addresses(self):
         for bad in ("", "-x", "a b", "a/b", "a;rm", "x" * 64):
             with self.assertRaises(admin.Refused):
@@ -225,6 +229,60 @@ class FirstPassword(unittest.TestCase):
             self.assertNotIn("method", t)
             self.assertIn("/api" + t["path"].split("?")[0], admin.API_TOKEN_PATHS)
         self.assertIn("/api" + f["check"], admin.API_TOKEN_PATHS)
+
+    def raw(self, *requests):
+        """Sends bytes on one connection and returns everything that comes back."""
+        import socket
+        with socket.create_connection(self.server.server_address[:2], timeout=5) as s:
+            s.sendall(b"".join(requests))
+            s.shutdown(socket.SHUT_WR)
+            return b"".join(iter(lambda: s.recv(65536), b""))
+
+    def test_a_body_nobody_reads_is_not_the_next_request(self):
+        """Caddy shares its connections: a request hidden in a body would run as someone else's."""
+        hidden = b"GET /health HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.9.9.9\r\n\r\n"
+        size = b"Content-Length: %d\r\n" % len(hidden)
+        for name, head in (
+                ("a GET", b"GET /health HTTP/1.1\r\nHost: x\r\n" + size),
+                ("another site's POST", b"POST /api/login HTTP/1.1\r\nHost: x\r\nOrigin: http://y\r\n" + size),
+                ("a token's POST", b"POST /api/rescan HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer pst_x\r\n" + size),
+                ("chunks", b"POST /api/login HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"),
+                ("a length that is none", b"GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: x\r\n")):
+            answer = self.raw(head + b"\r\n", hidden)
+            self.assertEqual(answer.count(b"HTTP/1.1 "), 1, name)
+            self.assertIn(b"Connection: close", answer, name)
+        # Requests that are read, or have no body, still share a connection.
+        login = b'POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}'
+        answer = self.raw(hidden, login, hidden)
+        self.assertEqual(answer.count(b"HTTP/1.1 "), 3)
+
+    def test_guesses_are_limited_for_one_address_only(self):
+        admin.set_password("mine")
+        with mock.patch.object(admin, "SESSIONS", admin.Sessions()), mock.patch.object(admin.time, "sleep"):
+            codes = []
+            guess = lambda: codes.append(self.call("/api/login", {"password": "no"})[0])  # noqa: E731
+            threads = [threading.Thread(target=guess) for _ in range(30)]  # all at once
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual((codes.count(401), codes.count(429)), (10, 20))
+            self.assertEqual(self.call("/api/login", {"password": "mine"})[0], 429)
+            with mock.patch.object(admin.outside_auth, "client_ip", return_value="192.168.1.7"):
+                self.assertEqual(self.call("/api/login", {"password": "mine"})[0], 200)
+
+    def test_the_limits(self):
+        s = admin.Sessions()
+        for _ in range(20):  # right passwords don't count
+            s.attempt_ok(s.attempt("192.168.1.7"))
+        for n in range(10):  # one device's many IPv6 addresses count as one
+            self.assertIsNotNone(s.attempt("fd00::%d" % (n + 1)))
+        self.assertIsNone(s.attempt("fd00::ffff"))
+        for n in range(40):
+            self.assertIsNotNone(s.attempt("10.0.0.%d" % n))
+        self.assertIsNone(s.attempt("10.0.1.1"))  # all together
+        with mock.patch.object(admin.time, "time", return_value=admin.time.time() + 301):
+            self.assertIsNotNone(s.attempt("fd00::1"))
 
     def test_health_needs_no_login(self):
         code, body = self.call("/health")

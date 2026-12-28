@@ -100,6 +100,14 @@ class OutsideAuth(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, message):
                 self.cfg(**settings)
 
+    def test_the_gateways_address_however_it_is_written(self):
+        path = os.path.join(self.tmp.name, "written.conf")
+        for written, seen in (("FD00:0::0:1", "fd00::1"), ("::ffff:192.168.1.40", "192.168.1.40")):
+            with open(path, "w") as f:
+                f.write("GATEWAY_IP=%s\nISSUER=https://id.test\nAUDIENCE=a\nGROUP=g\n" % written)
+            self.assertEqual(outside_auth.check(outside_auth.load(path), seen, {})[0], 401)
+        os.remove(path)
+
     def test_settings_shown_read_only(self):
         self.assertEqual(outside_auth.info(self.cfg()), {"gateway_ip": GATEWAY, "group": GROUP, "issuer": ISSUER})
 

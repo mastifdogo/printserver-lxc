@@ -75,16 +75,15 @@ download() {
 	tid=$(asset_id "$FILE")
 	sid=$(asset_id SHA256SUMS)
 	[ -n "$tid" ] || die "the $TAG release of $REPO has no $FILE"
+	[ -n "$sid" ] || die "the $TAG release of $REPO has no SHA256SUMS to check the download with"
 	get() { curl -fSL --progress-bar --max-time 3600 -H @"$AUTH" -H 'Accept: application/octet-stream' -o "$2" "$API/repos/$REPO/releases/assets/$1"; }
 	echo "Downloading $FILE from $REPO..."
 	get "$tid" "$tmp/$FILE" || die "the download failed"
-	if [ -n "$sid" ]; then
-		get "$sid" "$tmp/SHA256SUMS" 2>/dev/null || die "could not download SHA256SUMS"
-		want=$(awk -v f="$FILE" '$2 == f || $2 == "*"f { print $1 }' "$tmp/SHA256SUMS")
-		got=$(sha256sum "$tmp/$FILE" | cut -d' ' -f1)
-		[ -n "$want" ] && [ "$want" = "$got" ] || die "checksum mismatch: the download is not what the release lists"
-		echo "Checksum matches."
-	fi
+	get "$sid" "$tmp/SHA256SUMS" 2>/dev/null || die "could not download SHA256SUMS"
+	want=$(awk -v f="$FILE" '$2 == f || $2 == "*"f { print $1 }' "$tmp/SHA256SUMS")
+	got=$(sha256sum "$tmp/$FILE" | cut -d' ' -f1)
+	[ -n "$want" ] && [ "$want" = "$got" ] || die "checksum mismatch: the download is not what the release lists"
+	echo "Checksum matches."
 	mkdir -p "$CACHE"
 	mv "$tmp/$FILE" "$CACHE/$FILE"
 	chmod 0644 "$CACHE/$FILE"
@@ -109,10 +108,11 @@ give_token() {
 	rc=0
 	(
 		set -e
-		[ -d "$root/etc" ] || exit 1
+		# Never through a link the container made: it would lead somewhere on this host.
+		[ -d "$root/etc" ] && [ ! -L "$root/etc" ] && [ ! -L "$root/etc/$APP" ] || exit 1
 		owner=$(stat -c '%u:%g' "$root/etc")
 		[ -d "$root/etc/$APP" ] || { mkdir "$root/etc/$APP"; chown "$owner" "$root/etc/$APP"; chmod 0755 "$root/etc/$APP"; }
-		[ ! -L "$root/etc/$APP" ] && [ ! -L "$root/etc/$APP/github-token" ] || exit 1
+		[ ! -L "$root/etc/$APP/github-token" ] || exit 1
 		(umask 077 && printf '%s\n' "$TOKEN" >"$root/etc/$APP/github-token")
 		chown "$owner" "$root/etc/$APP/github-token"
 		chmod 0600 "$root/etc/$APP/github-token"

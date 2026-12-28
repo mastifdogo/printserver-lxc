@@ -2,6 +2,7 @@
 admin page's Settings → Backups, and the updater's copy before an update,
 against the fake NFS server."""
 import errno
+import fcntl
 import http.server
 import io
 import json
@@ -137,6 +138,22 @@ class Backups(Setup):
         self.assertTrue(os.path.exists(stamp))
         with mock.patch.object(backup, "backup_now", side_effect=AssertionError("ran twice in a night")):
             backup.run()
+
+    def test_one_that_was_cut_short_is_not_still_running(self):
+        backup.write_status("running", "Backing up…")
+        self.assertEqual(backup.current_status()["state"], "running")
+        os.utime(backup.STATUS_FILE, (1, 1))
+        self.assertEqual(backup.current_status()["state"], "error")
+
+    def test_asked_while_another_runs(self):
+        """The request goes, or the .path unit starts this over and over until systemd stops it for good."""
+        os.makedirs(backup.STATUS_DIR, exist_ok=True)
+        write(backup.CONFIG_DIR + "/run-now", "")
+        with open(os.path.join(backup.STATUS_DIR, ".lock"), "w") as lock, mock.patch("os.geteuid", return_value=990):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(SystemExit, "another backup is running"):
+                backup.main(["printserver-backup"])
+        self.assertFalse(os.path.exists(backup.CONFIG_DIR + "/run-now"))
 
     def test_a_failure_says_so(self):
         backup.save_settings(dict(self.settings, export="/mnt/nope"))
@@ -285,6 +302,13 @@ class BackupFolder(Page):
             ok, message, _ = backup.bf.test(backup.bf.mounted(), "printserver")
         self.assertFalse(ok)
         self.assertIn("systemctl restart nas-share-", message)
+
+    def test_a_list_that_cant_be_read_says_why(self):
+        gone = OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN))
+        with mock.patch.object(backup.bf, "list_backups", side_effect=gone):
+            code, body = self.call("/api/backup/list")
+        self.assertEqual(code, 400)
+        self.assertIn("systemctl restart nas-share-", body["error"])
 
     def test_backups_go_there_with_nothing_set(self):
         settings = backup.load_settings()

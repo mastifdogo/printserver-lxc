@@ -46,6 +46,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 
 from pathlib import Path
 
@@ -74,6 +75,7 @@ DAY = 20 * 3600  # "once a night", with room for the timer's random delay
 COLLECT = ["etc/cups", "etc/printserver"]
 EXCLUDE = ["etc/printserver/admin.hash", "etc/printserver/must-change-password", "etc/printserver/backup.json",
            "etc/printserver/api-tokens.json", "etc/printserver/github-token", "etc/printserver/github-token.new",
+           "etc/printserver/github-token.tmp",  # pve-template.sh token, cut short
            "etc/cups/ssl"]
 MAX_AGE = 600  # a collection older than this is from another time: the collecting failed
 
@@ -222,6 +224,15 @@ def read_status():
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def current_status():
+    """read_status for the page: a backup that was killed (a reboot, the unit's 15 minutes)
+    never wrote how it ended, and must not look as if it were still running."""
+    status = read_status()
+    if status.get("state") == "running" and older_than(STATUS_FILE, 20 * 60):
+        status.update(state="error", message="The last backup was cut short before it finished.")
+    return status
 
 
 def write_status(state, message, **fields):
@@ -545,11 +556,18 @@ def main(argv):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            if cmd == "run":
+                # The backup that is running answers this request too. Left there, the request
+                # would start this again and again until systemd gives up on the .path unit.
+                try:
+                    os.remove(os.path.join(CONFIG_DIR, "run-now"))
+                except OSError:
+                    pass
             sys.exit("printserver-backup: another backup is running")
         if cmd == "now":
             sys.exit(now(*args))
         run()
-    except (BackupError, OSError, EOFError, tarfile.TarError, service_user.NoUser, subprocess.TimeoutExpired) as e:
+    except (BackupError, OSError, EOFError, zlib.error, tarfile.TarError, service_user.NoUser, subprocess.TimeoutExpired) as e:
         sys.exit("printserver-backup: %s" % e)
 
 

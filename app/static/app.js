@@ -315,10 +315,11 @@ function waitForBackup() {
   let tries = 0;
   backupWaiting = setInterval(async () => {
     tries += 1;
+    if (tries > 200) { clearInterval(backupWaiting); backupWaiting = null; return; }
     try {
       const s = await fetch('/api/state').then((r) => (r.ok ? r.json() : null));
       if (!s) return;
-      if (!s.backup.running || tries > 200) { clearInterval(backupWaiting); backupWaiting = null; backupListed = false; }
+      if (!s.backup.running) { clearInterval(backupWaiting); backupWaiting = null; backupListed = false; }
       renderBackup(s.backup);
     } catch (e) { /* try again */ }
   }, 3000);

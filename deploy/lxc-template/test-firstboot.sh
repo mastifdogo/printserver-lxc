@@ -37,6 +37,7 @@ chroot "$rootfs" sh -euc '
 	for f in initial-password admin.hash must-change-password; do [ "$(stat -c "%a %u:%g" $own/$f)" = "600 990:990" ]; done
 	[ ! -e /root/printserver-admin-password ] && [ ! -e /etc/printserver/admin.hash ]
 	[ -s /etc/ssh/ssh_host_ed25519_key ]
+	mkdir -p /run/sshd && sshd -T | grep -qx "denyusers admin"   # the CUPS login does not open SSH
 	grep -q "Admin page: https" /etc/motd && grep -q "$own/initial-password" /etc/motd
 	grep -q "https://\\\\4/" /etc/issue
 	! ls /etc/systemd/system/printserver-update* 2>/dev/null   # nothing in here can start an update
@@ -78,6 +79,7 @@ name=$(chroot "$rootfs" printserver-tls names | head -n1)
 # unpacked image has no systemd to give the caddy user its port capability).
 chroot "$rootfs" setpriv --reuid=990 --regid=990 --clear-groups --no-new-privs env HOME=/var/lib/printserver/admin PRINTSERVER_ADDR=127.0.0.1:8080 /usr/local/sbin/printserver-admin serve &
 admin_pid=$!
+mkdir -p "$rootfs/run/caddy-printserver" # the unit's RuntimeDirectory=
 chroot "$rootfs" env HOME=/var/lib/caddy caddy run --config /etc/caddy/printserver/Caddyfile >/dev/null 2>&1 &
 caddy_pid=$!
 trap 'kill "$caddy_pid" 2>/dev/null || true; cleanup' EXIT
