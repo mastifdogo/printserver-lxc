@@ -19,13 +19,16 @@ TimeoutStartSec=15min
 Nice=10
 UMask=0077
 
-ReadWritePaths=/var/lib/printserver/backup-config /var/lib/printserver/backup-status -/backup
+ReadWritePaths=/var/lib/printserver/backup-config /var/lib/printserver/backup-status
 # Only for the older NFS export: a NAS expects connections from a port below
 # 1024. Goes when that goes.
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
-ProtectSystem=strict
+# full, not strict, and /backup in no ReadWritePaths=: either would have systemd set
+# up /backup before each start, and with the host's mount of it gone that fails and
+# nothing says why no backup is made. The user printserver can write to little else anyway.
+ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes

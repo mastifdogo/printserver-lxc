@@ -143,8 +143,12 @@ class Units(unittest.TestCase):
         for name in ("printserver-admin.service", "printserver-backup.service", "printserver-backup-collect.service",
                      "printserver-restart@.service"):
             u = Unit(name)
-            for key, value in (("NoNewPrivileges", "yes"), ("ProtectSystem", "strict"), ("ProtectHome", "yes")):
+            # strict and a ReadWritePaths= for /backup keep a unit from starting when that mount is gone.
+            strict = name not in ("printserver-admin.service", "printserver-backup.service")
+            for key, value in (("NoNewPrivileges", "yes"), ("ProtectSystem", "strict" if strict else "full"), ("ProtectHome", "yes")):
                 self.assertEqual(u.one(key), value, name)
+            self.assertNotIn("/backup", " ".join(u.get("ReadWritePaths", [])).split(), name)
+            self.assertNotIn("-/backup", " ".join(u.get("ReadWritePaths", [])).split(), name)
 
     def test_the_cups_login_does_not_open_ssh(self):
         self.assertIn("\nDenyUsers admin\n", read(os.path.join(FILES, "sshd-printserver.conf")))

@@ -302,6 +302,13 @@ class BackupFolder(Page):
         self.assertFalse(ok)
         self.assertIn("systemctl restart nas-share-", message)
 
+    def test_a_mount_that_is_gone_is_the_reason_given(self):
+        gone = OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN))
+        with mock.patch.object(backup.os, "listdir", side_effect=gone), mock.patch.object(backup, "make_archive") as made:
+            with self.assertRaisesRegex(backup.BackupError, "can't open .*systemctl restart nas-share-"):
+                backup.backup_now()
+        made.assert_not_called()
+
     def test_a_list_that_cant_be_read_says_why(self):
         gone = OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN))
         with mock.patch.object(backup.bf, "list_backups", side_effect=gone):

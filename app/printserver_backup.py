@@ -439,6 +439,11 @@ def backup_now(reason="", settings=None):
     t = None if root else target(settings)
     work = tempfile.mkdtemp(prefix="printserver-backup-")
     try:
+        if root:  # first: with the mount gone, collecting root's part fails too, and is not the reason
+            try:
+                os.listdir(root)
+            except OSError as e:
+                raise BackupError(bf.explain(e, "can't open %s" % root, os.getuid(), "The print server"))
         archive = os.path.join(work, ARCHIVE)
         files = make_archive(archive)
         folder = nfs.backup_folder_name(PREFIX)
