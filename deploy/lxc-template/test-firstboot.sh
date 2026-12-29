@@ -17,10 +17,13 @@ drivers=${3:-}
 
 rootfs=$(mktemp -d)
 admin_pid=""
+caddy_log=$(mktemp)
+# Which check failed, and what Caddy said: most checks here print nothing themselves.
+trap 'echo "test-firstboot: line $LINENO failed: $BASH_COMMAND" >&2; tail -n 20 "$caddy_log" >&2' ERR
 cleanup() {
 	[ -n "$admin_pid" ] && kill "$admin_pid" 2>/dev/null || true
 	umount "$rootfs/proc" "$rootfs/dev" 2>/dev/null || true
-	rm -rf "$rootfs"
+	rm -rf "$rootfs" "$caddy_log"
 }
 trap cleanup EXIT
 tar --zstd -xpf "$tpl" -C "$rootfs"
@@ -80,13 +83,15 @@ name=$(chroot "$rootfs" printserver-tls names | head -n1)
 chroot "$rootfs" setpriv --reuid=990 --regid=990 --clear-groups --no-new-privs env HOME=/var/lib/printserver/admin PRINTSERVER_ADDR=127.0.0.1:8080 /usr/local/sbin/printserver-admin serve &
 admin_pid=$!
 mkdir -p "$rootfs/run/caddy-printserver" # the unit's RuntimeDirectory=
-chroot "$rootfs" env HOME=/var/lib/caddy caddy run --config /etc/caddy/printserver/Caddyfile >/dev/null 2>&1 &
+chroot "$rootfs" env HOME=/var/lib/caddy caddy run --config /etc/caddy/printserver/Caddyfile >"$caddy_log" 2>&1 &
 caddy_pid=$!
 trap 'kill "$caddy_pid" 2>/dev/null || true; cleanup' EXIT
 cp "$rootfs/etc/caddy/printserver/root.crt" "$rootfs/tmp/root.crt"
 base=https://$name
 curl() { command curl --noproxy '*' --resolve "$name:443:127.0.0.1" --resolve "$name:80:127.0.0.1" --cacert "$rootfs/tmp/root.crt" "$@"; }
-for _ in $(seq 1 30); do curl -sf -o /dev/null "$base/health" && break; sleep 1; done
+up=""
+for _ in $(seq 1 30); do curl -sf -o /dev/null "$base/health" && { up=yes; break; }; sleep 1; done
+[ -n "$up" ] || { echo "test-firstboot: $base/health did not answer in 30 seconds:" >&2; curl -sS -o /dev/null "$base/health" || true; kill -0 "$caddy_pid" || true; false; }
 # Port 80: the root certificate, and a redirect for everything else.
 [ "$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" "http://$name/x")" = "308 $base/x" ]
 curl -sf "http://$name/ca.crt" | cmp - "$rootfs/tmp/root.crt"
