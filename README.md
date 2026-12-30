@@ -476,6 +476,7 @@ The admin page's "USB devices" and "Services" sections first, or
 | A service isn't `active` | `pct exec <ctid> -- journalctl -u <service> -n 50`. A `226/NAMESPACE` error means nesting is off (step 2). |
 | The container won't start: "Failed to run autodev hooks" | It has a Proxmox Device Passthrough entry for the same USB device. Remove it (`pct set <ctid> --delete dev0`); the setup script passes every USB device in already. |
 | Console goes back to `login:` | The root password is the one typed in Create CT; `pct enter <ctid>` then `passwd` sets one. (The admin page's password is a different one: see step 5.) |
+| 502 after updating from v0.5.0 or older, and the version is still the old one | The old updater couldn't see that v0.6.0 to v0.8.5 had started, and put the old version back while Caddy kept its ports. Newer releases answer it: `sh pve-template.sh update <ctid>` again. |
 | An update failed | It says why; the version before is still running. `pct exec <ctid> -- journalctl -u printserver-admin -n 50` has more. The container needs to reach github.com. |
 | The admin page doesn't start: "Permission denied" for `outside-auth.conf` | The file was written for root only: `pct exec <ctid> -- sh -c 'chgrp printserver /etc/printserver/outside-auth.conf && chmod 0640 /etc/printserver/outside-auth.conf && systemctl restart printserver-admin'`. |
 | The page can't add or change printers after an update | `cupsd.conf` was changed by hand in a way the update couldn't add the page's user to. Compare it with `/etc/cups/cupsd.conf.printserver-new`. |

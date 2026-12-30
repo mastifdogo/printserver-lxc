@@ -95,6 +95,10 @@ for _ in $(seq 1 30); do curl -sf -o /dev/null "$base/health" && { up=yes; break
 # Port 80: the root certificate, and a redirect for everything else.
 [ "$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" "http://$name/x")" = "308 $base/x" ]
 curl -sf "http://$name/ca.crt" | cmp - "$rootfs/tmp/root.crt"
+# From inside, port 80 also answers the health check of updaters from before Caddy
+# (up to v0.5.0), or they put the old version back. Not under any other name.
+curl -sf http://127.0.0.1/health | grep -q "\"version\": \"$version\""
+[ "$(curl -s -o /dev/null -w "%{http_code}" "http://$name/health")" = 308 ]
 curl -sfI "$base/" | grep -qi '^strict-transport-security: max-age='
 jar=$(mktemp)
 pw=$(cat "$rootfs/var/lib/printserver/admin/initial-password")
