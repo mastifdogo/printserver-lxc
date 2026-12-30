@@ -114,8 +114,8 @@ class FirstPassword(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = self.tmp.name
-        self.saved = admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.TOKENS_FILE, admin.run
-        admin.TOKENS_FILE = d + "/api-tokens.json"
+        self.saved = admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.TOKENS_FILE, admin.run, admin.TOOLS_OFF_FILE
+        admin.TOKENS_FILE, admin.TOOLS_OFF_FILE = d + "/api-tokens.json", d + "/mcp-tools-off.json"
         admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE = d + "/admin.hash", d + "/must-change", d + "/pw"
         self.ran = []
         admin.run = lambda args, timeout=30, stdin=None: (self.ran.append(args), (0, "", ""))[1]
@@ -128,7 +128,7 @@ class FirstPassword(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
-        admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.TOKENS_FILE, admin.run = self.saved
+        admin.HASH_FILE, admin.MUST_CHANGE, admin.PW_FILE, admin.TOKENS_FILE, admin.run, admin.TOOLS_OFF_FILE = self.saved
         self.tmp.cleanup()
 
     def call(self, path, body=None):
@@ -243,10 +243,41 @@ class FirstPassword(unittest.TestCase):
         f = admin.mcp_connection_file("https://print.lan/", "pst_x", "")
         self.assertEqual((f["format"], f["name"], f["base_url"]), ("mcp-connection/1", "printserver", "https://print.lan/api"))
         self.assertLessEqual(len(f["about"]), 1000)
-        for t in f["tools"]:
+        self.assertEqual(f["tools_from"], "/mcp-tools")
+        self.assertNotIn("tools", f)
+        self.assertIn("/api/mcp-tools", admin.API_TOKEN_PATHS)
+        for t in admin.MCP_TOOLS:
             self.assertNotIn("method", t)
             self.assertIn("/api" + t["path"].split("?")[0], admin.API_TOKEN_PATHS)
         self.assertIn("/api" + f["check"], admin.API_TOKEN_PATHS)
+
+    def test_mcp_tools_are_switched_here(self):
+        import urllib.request
+        admin.set_password("mine")
+        token = admin.create_api_token("mcp-server")
+        names = [t["name"] for t in admin.MCP_TOOLS]
+
+        def listed():
+            req = urllib.request.Request(self.base + "/api/mcp-tools", headers={"Authorization": "Bearer " + token})
+            with urllib.request.urlopen(req) as r:
+                doc = json.load(r)
+            self.assertEqual(doc["format"], "mcp-tools/1")
+            return [t["name"] for t in doc["tools"]]
+
+        self.assertEqual(listed(), names)
+        self.assertEqual(self.get("/api/mcp", token), 403)  # the switches are the admin's
+        self.assertEqual(self.call("/api/mcp", {"tools": {"logs": False}})[0], 401)
+        self.assertEqual(self.call("/api/login", {"password": "mine"})[0], 200)
+        for bad in (None, [], {"nope": False}, {"logs": "off"}):
+            self.assertEqual(self.call("/api/mcp", {"tools": bad})[0], 400)
+        code, info = self.call("/api/mcp", {"tools": {"logs": False, "backups": False}})
+        self.assertEqual((code, info["connected"], [t["name"] for t in info["tools"] if not t["enabled"]]),
+                         (200, True, ["logs", "backups"]))
+        self.call("/api/mcp", {"tools": {"backups": True}})
+        self.assertEqual(listed(), [n for n in names if n != "logs"])
+        with open(admin.TOOLS_OFF_FILE, "w") as f:
+            f.write("{broken")
+        self.assertEqual(listed(), [])
 
     def raw(self, *requests):
         """Sends bytes on one connection and returns everything that comes back."""

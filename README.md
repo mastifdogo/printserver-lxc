@@ -341,7 +341,7 @@ ones than the days to keep are removed.
 
 - What is in it: `/etc/cups` (the printers, their drivers/PPDs,
   `cupsd.conf`), `/etc/printserver` and the Raven Compact's calibration
-  (`/etc/sane.d/raven-compact-*.txt`), and the admin page's API tokens. Not in it: the admin password's hash
+  (`/etc/sane.d/raven-compact-*.txt`), and the admin page's API tokens and MCP tool switches. Not in it: the admin password's hash
   and CUPS's TLS key, which belong to one container. A restored server keeps
   its own password.
 - Nothing is mounted: the server speaks NFSv4.2 itself (TCP 2049), from a
@@ -453,13 +453,23 @@ sh pve-template.sh connect <mcp-ctid> <printserver-ctid> printserver-admin
 That runs `printserver-admin mcp-connection` in this container. It
 makes the API token `mcp-server` and prints the connection file (format
 `mcp-connection/1`: the first address on the certificate, from
-`printserver-tls url`, the token, this container's root certificate and the
-tools). Running it again makes a new token and the old one stops working.
+`printserver-tls url`, the token and this container's root certificate).
+Running it again makes a new token and the old one stops working.
 Pass `--url https://<name>` if the MCP server reaches it by another name.
 
+**Settings → MCP tools** on the admin page switches each tool on or off. The
+switches are only here: the MCP server asks the print server for the list
+(`/api/mcp-tools`) every minute, so a tool switched off is gone for Claude
+within about a minute (up to ten if the MCP server can't reach the print
+server). They are kept in `/var/lib/printserver/admin/mcp-tools-off.json`, and
+backups carry them. This needs MCP server 0.7.0 or newer. If the print server
+was connected before it had these switches, run `connect` once more: until then
+the MCP server keeps using the tools in the file it has, whatever the switches
+say.
+
 The token (`Authorization: Bearer pst_...`) reads only `/api/me`,
-`/api/state`, `/api/scanners`, `/api/logs` and `/api/backup/list`; anything
-else, and every change, is refused. Only a hash of it is kept, in
+`/api/state`, `/api/scanners`, `/api/logs`, `/api/backup/list` and
+`/api/mcp-tools`; anything else, and every change, is refused. Only a hash of it is kept, in
 `/var/lib/printserver/admin/api-tokens.json` (the admin page only).
 
 ## When something doesn't show up

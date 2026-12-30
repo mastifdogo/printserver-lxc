@@ -57,6 +57,7 @@ HASH_FILE = os.path.join(ADMIN_DIR, "admin.hash")
 MUST_CHANGE = os.path.join(ADMIN_DIR, "must-change-password")
 PW_FILE = os.path.join(ADMIN_DIR, "initial-password")  # the generated one, until the admin chooses their own
 TOKENS_FILE = os.path.join(ADMIN_DIR, "api-tokens.json")
+TOOLS_OFF_FILE = os.path.join(ADMIN_DIR, "mcp-tools-off.json")  # Settings → MCP tools
 ACTION_DIR = os.path.join(STATE, "actions")  # root's folder, where this page may only create files
 MIN_PASSWORD = 4
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -606,7 +607,8 @@ def logs(unit):
 # token reads the few things in API_TOKEN_PATHS and nothing else.
 
 API_TOKEN_RE = re.compile(r"^pst_[A-Za-z0-9_-]{43}$")
-API_TOKEN_PATHS = ("/api/me", "/api/state", "/api/scanners", "/api/logs", "/api/backup/list")
+API_TOKEN_PATHS = ("/api/me", "/api/state", "/api/scanners", "/api/logs", "/api/backup/list",
+                   "/api/mcp-tools")
 
 
 def _token_hash(token):
@@ -836,6 +838,10 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_body(200, f.read(), "image/png")
                 except OSError:
                     self.send_json({"error": "No test scan yet."}, 404)
+            elif url.path == "/api/mcp-tools":
+                self.send_json(mcp_published())
+            elif url.path == "/api/mcp":
+                self.send_json(mcp_info())
             elif url.path == "/api/backup/list":
                 self.send_json({"backups": backup_list()})
             elif url.path == "/api/backup/download":
@@ -960,6 +966,9 @@ class Handler(BaseHTTPRequestHandler):
             printer_action(parts[1], parts[2])
         elif len(parts) == 3 and parts[0] == "services" and parts[2] == "restart":
             restart([parts[1]])
+        elif parts == ["mcp"]:
+            mcp_switch(body.get("tools"))
+            return mcp_info()
         elif parts == ["rescan"]:
             restart(RESCAN)
         elif parts == ["raven", "flatfield"]:
@@ -1118,6 +1127,51 @@ MCP_TOOLS = [
 ]
 
 
+# Which of them the MCP server gets is switched on the admin page (Settings → MCP tools).
+# It asks /api/mcp-tools every minute and offers Claude what that lists. Only the names
+# switched off are kept, so a tool that a later version adds starts switched on.
+TOOLS_LOCK = threading.Lock()
+
+
+def _tools_off():
+    try:
+        with open(TOOLS_OFF_FILE) as f:
+            names = json.load(f)
+        if isinstance(names, list):
+            return {n for n in names if isinstance(n, str)}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError):
+        pass
+    return {t["name"] for t in MCP_TOOLS}  # not readable: rather none than one that was switched off
+
+
+def mcp_published():
+    """What the MCP server is told: the tools that are switched on, and only those."""
+    off = _tools_off()
+    return {"format": "mcp-tools/1", "about": MCP_ABOUT, "tools": [t for t in MCP_TOOLS if t["name"] not in off]}
+
+
+def mcp_info():
+    """For the admin page: every tool with its switch, and whether the MCP server has a token."""
+    off = _tools_off()
+    return {"connected": "mcp-server" in _read_api_tokens(),
+            "tools": [{"name": t["name"], "title": t["title"], "description": t["description"],
+                       "enabled": t["name"] not in off} for t in MCP_TOOLS]}
+
+
+def mcp_switch(change):
+    """{name: True or False}; the tools not named stay as they are."""
+    names = {t["name"] for t in MCP_TOOLS}
+    if not isinstance(change, dict) or not all(n in names and isinstance(on, bool) for n, on in change.items()):
+        raise Refused("Send tools: each tool's name with true or false.")
+    with TOOLS_LOCK:
+        off = _tools_off()
+        for name, on in change.items():
+            (off.discard if on else off.add)(name)
+        write_private(TOOLS_OFF_FILE, json.dumps(sorted(off)))
+
+
 def mcp_connection_file(base_url, token, ca):
     return {
         "format": "mcp-connection/1",
@@ -1129,7 +1183,7 @@ def mcp_connection_file(base_url, token, ca):
         **({"ca": ca} if ca else {}),
         "check": "/me",
         "enabled": True,
-        "tools": MCP_TOOLS,
+        "tools_from": "/mcp-tools",
     }
 
 

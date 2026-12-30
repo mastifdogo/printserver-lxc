@@ -62,6 +62,7 @@ ROOT = os.environ.get("PRINTSERVER_ROOT", "/")  # what is backed up and restored
 ADMIN_DIR = os.path.join(STATE, "admin")  # the admin page's own files (printserver_admin.py)
 SETTINGS = os.path.join(ADMIN_DIR, "backup.json")
 TOKENS = os.path.join(ADMIN_DIR, "api-tokens.json")
+TOOLS_OFF = os.path.join(ADMIN_DIR, "mcp-tools-off.json")  # which tools the MCP server does not get
 CALIBRATION = os.path.join(STATE, "calibration")  # the Raven Compact's; /etc/sane.d links to it
 COLLECTED = os.path.join(os.environ.get("PRINTSERVER_RUN", "/run/printserver-backup"), "collected.tar")
 CONFIG_DIR = os.path.join(STATE, "backup-config")  # what the admin page asks for: run-now
@@ -88,7 +89,7 @@ RESTORE = [
     (re.compile(r"etc/cups/(cupsd\.conf|lpoptions)"), (0o644, "root")),
     (re.compile(r"etc/cups/ppd/[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\.ppd"), (0o640, "lp")),
     (re.compile(r"etc/printserver/outside-auth\.conf"), (0o640, service_user.USER)),
-    (re.compile(r"etc/printserver/api-tokens\.json"), None),
+    (re.compile(r"etc/printserver/(api-tokens|mcp-tools-off)\.json"), None),
     (re.compile(r"etc/sane\.d/raven-compact-(flatfield|fringe)\.txt"), None),
 ]
 # Where a backup's other files may be: skipped, and named in the message. Anywhere else, it is no backup of ours.
@@ -298,7 +299,7 @@ def make_run_dir():
 
 def own_files():
     """What the backup's user adds itself: [(path, name in the archive)]."""
-    out = [(TOKENS, "etc/printserver/api-tokens.json")]
+    out = [(TOKENS, "etc/printserver/api-tokens.json"), (TOOLS_OFF, "etc/printserver/mcp-tools-off.json")]
     out += [(os.path.join(CALIBRATION, n), "etc/sane.d/" + n)
             for n in ("raven-compact-flatfield.txt", "raven-compact-fringe.txt")]
     return [(p, n) for p, n in out if os.path.isfile(p)]
@@ -399,6 +400,15 @@ def check_files(files):
             ok = False
         if not ok:
             raise BackupError("the backup's API tokens are not readable; nothing was restored")
+    tools = files.get("etc/printserver/mcp-tools-off.json")
+    if tools is not None:
+        try:
+            names = json.loads(tools)
+            ok = isinstance(names, list) and all(isinstance(n, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,40}", n) for n in names)
+        except ValueError:
+            ok = False
+        if not ok:
+            raise BackupError("the backup's list of MCP tools is not readable; nothing was restored")
 
 
 def _put(path, data, mode, group=None):
@@ -422,6 +432,8 @@ def _put_own(files):
     for name, data in files.items():
         if name.startswith("etc/sane.d/"):
             _put(os.path.join(CALIBRATION, os.path.basename(name)), data, 0o644)  # AirSane reads it
+        elif name.endswith("/mcp-tools-off.json"):
+            _put(TOOLS_OFF, data, 0o600)
         else:
             _put(TOKENS, data, 0o600)
 

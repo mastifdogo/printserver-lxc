@@ -69,6 +69,7 @@ function showChoose(forced) {
 // Each page's name in the window's title bar, as the sidebar says it; every Settings tab is "Settings".
 const PAGES = {printers: 'Printers', scanners: 'Scanners', raven: 'Raven Compact', usb: 'USB devices', services: 'Services',
   tailscale: 'Tailscale', 'settings/account': 'Settings', 'settings/appearance': 'Settings', 'settings/backups': 'Settings',
+  'settings/mcp': 'Settings',
   'settings/updates': 'Settings'};
 // Older addresses: #settings opens its first tab, #updates the Updates tab.
 const ALIASES = {settings: 'settings/account', updates: 'settings/updates'};
@@ -123,6 +124,22 @@ async function load() {
   renderRaven(s.raven);
   renderBackup(s.backup);
   showPage();
+  renderMcp(await api('/api/mcp'));
+}
+
+// --- Settings → MCP tools ----------------------------------------------------
+function renderMcp(m) {
+  put($('mcp-status'), [m.connected ? badge('connected', 'ok') : badge('not connected')]);
+  put($('mcp-tools'), m.tools.map((t) => h('label', {class: 'tool'},
+    h('input', {type: 'checkbox', checked: t.enabled, onchange: (e) => switchTool(e.target, t.name)}),
+    h('span', null, h('strong', null, t.title), h('br'), h('span', {class: 'small muted'}, t.description)))));
+}
+async function switchTool(box, name) {
+  const on = box.checked;
+  say('error', ''); box.disabled = true;
+  try { await api('/api/mcp', {tools: {[name]: on}}); }
+  catch (e) { box.checked = !on; say('error', e.message); }
+  box.disabled = false;
 }
 
 // --- Raven Compact calibration ---------------------------------------------

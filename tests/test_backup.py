@@ -67,6 +67,7 @@ class Setup(unittest.TestCase):
         self.addCleanup(euid.stop)
         for k, v in {"ROOT": d, "STATE": state, "ADMIN_DIR": state + "/admin",
                      "SETTINGS": state + "/admin/backup.json", "TOKENS": state + "/admin/api-tokens.json",
+                     "TOOLS_OFF": state + "/admin/mcp-tools-off.json",
                      "CALIBRATION": state + "/calibration", "COLLECTED": self.tmp.name + "/run/collected.tar",
                      "CONFIG_DIR": state + "/backup-config", "STATUS_DIR": state + "/backup-status",
                      "STATUS_FILE": state + "/backup-status/status.json"}.items():
@@ -165,11 +166,13 @@ class Backups(Setup):
 
     def test_restore_puts_back_only_the_setup(self):
         backup.save_settings(self.settings)
+        write(backup.TOOLS_OFF, '["logs"]')
         backup.backup_now()
         [folder] = self.backups()
         dest = os.path.join(self.tmp.name, "fetched")
         nfs.fetch_backup(backup.target(backup.load_settings()), folder, dest, prefixes=[backup.PREFIX])
         write(self.root + "/etc/cups/printers.conf", "changed\n")
+        write(backup.TOOLS_OFF, "[]")
         os.remove(self.root + "/etc/cups/ppd/office.ppd")
         with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)):
             message = backup.restore(os.path.join(dest, backup.ARCHIVE))
@@ -179,6 +182,10 @@ class Backups(Setup):
         self.assertTrue(os.path.exists(self.root + "/etc/cups/ppd/office.ppd"))
         with open(self.root + "/etc/printserver/admin.hash") as f:
             self.assertEqual(f.read(), "pbkdf2$secret")  # this server's own password stays
+        with open(backup.TOOLS_OFF) as f:
+            self.assertEqual(json.load(f), ["logs"])
+        with open(backup.TOKENS) as f:
+            self.assertIn("mcp-server", json.load(f))
         self.assertIn("etc/printserver/update-repo", message)  # named as not restored: it says who root's updates come from
 
     def test_restore_refuses_other_files(self):
@@ -430,6 +437,7 @@ class HostileBackup(Setup):
             "fifo": ("etc/cups/x", (tarfile.FIFOTYPE, "")),
             "twice": good,
             "CUPS's environment": ("etc/cups/cupsd.conf", b"Listen 631\nSetEnv LD_PRELOAD /tmp/x\n"),
+            "MCP tools": ("etc/printserver/mcp-tools-off.json", b'{"logs": true}'),
             "tokens": ("etc/printserver/api-tokens.json", b'{"x": {"sha256": "short"}}'),
         }
         before = self.tree()

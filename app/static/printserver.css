@@ -31,3 +31,6 @@ td:first-child { min-width: 12rem; }
 #backup-list { margin-top: 0.75rem; }
 #backup-label { overflow-wrap: anywhere; }
 #backups > details { margin-top: 0.75rem; }
+/* Settings → MCP tools: a tool's box beside its name and what it does. */
+label.tool { display: flex; flex-direction: row; align-items: flex-start; gap: 0.6rem; padding: 0.5rem 0; border-top: 1px solid var(--border); }
+label.tool input { width: auto; margin: 0.25rem 0 0; flex: none; }
