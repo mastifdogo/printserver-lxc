@@ -29,7 +29,7 @@ settings, the admin page's settings and the Raven Compact's calibration.
 Not the admin password: a restored server keeps its own.
 
 The backup is written by the container's user `printserver` (uid 990), not by
-root: nothing that runs as root writes to `/backup`.
+root. No part of a backup runs as root.
 
 ## What you need
 

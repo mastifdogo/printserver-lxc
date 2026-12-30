@@ -73,10 +73,10 @@ def call(fn, *args):
         raise OSError(said or "the part that runs as %s failed" % USER)
 
 
-def run(args, **kw):
-    """A program as the service user, keeping only the right to connect from a
-    reserved port, which NFS servers expect (nfs_client.py)."""
+def run(args, capability="net_bind_service", **kw):
+    """A program as the service user, keeping one capability of root's: by default
+    the right to connect from a reserved port, which NFS servers expect (nfs_client.py)."""
     _entry()
-    keep = "-all,+net_bind_service"
+    keep = "-all,+" + capability
     return subprocess.run(["setpriv", "--reuid=%d" % UID, "--regid=%d" % GID, "--clear-groups", "--no-new-privs",
                            "--inh-caps=" + keep, "--ambient-caps=" + keep, "--bounding-set=" + keep] + args, cwd="/", **kw)

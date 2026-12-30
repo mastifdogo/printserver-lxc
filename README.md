@@ -352,8 +352,8 @@ ones than the days to keep are removed.
   and asks (`/var/lib/printserver/backup-config/run-now`); the backup itself is
   `printserver-backup.service`, started by `printserver-backup.path` and
   `printserver-backup.timer`. It runs as the user `printserver` (990:990) and
-  writes the files; `printserver-backup-collect.service` first gathers what only
-  root can read. Its log: `journalctl -u printserver-backup`. By hand:
+  writes the files; `printserver-backup-collect.service`, the same user, first
+  gathers the settings that are root's. Its log: `journalctl -u printserver-backup`. By hand:
   `pct exec <ctid> -- printserver-backup now`.
 
 **Restoring:** press **Download** beside a backup, then on the Proxmox host:
@@ -476,6 +476,7 @@ The admin page's "USB devices" and "Services" sections first, or
 | A service isn't `active` | `pct exec <ctid> -- journalctl -u <service> -n 50`. A `226/NAMESPACE` error means nesting is off (step 2). |
 | The container won't start: "Failed to run autodev hooks" | It has a Proxmox Device Passthrough entry for the same USB device. Remove it (`pct set <ctid> --delete dev0`); the setup script passes every USB device in already. |
 | Console goes back to `login:` | The root password is the one typed in Create CT; `pct enter <ctid>` then `passwd` sets one. (The admin page's password is a different one: see step 5.) |
+| 502 after updating from v0.5.0 or older, and the version is still the old one | The old updater couldn't see that v0.6.0 to v0.8.5 had started, and put the old version back while Caddy kept its ports. Newer releases answer it: `sh pve-template.sh update <ctid>` again. |
 | An update failed | It says why; the version before is still running. `pct exec <ctid> -- journalctl -u printserver-admin -n 50` has more. The container needs to reach github.com. |
 | The admin page doesn't start: "Permission denied" for `outside-auth.conf` | The file was written for root only: `pct exec <ctid> -- sh -c 'chgrp printserver /etc/printserver/outside-auth.conf && chmod 0640 /etc/printserver/outside-auth.conf && systemctl restart printserver-admin'`. |
 | The page can't add or change printers after an update | `cupsd.conf` was changed by hand in a way the update couldn't add the page's user to. Compare it with `/etc/cups/cupsd.conf.printserver-new`. |
@@ -525,12 +526,17 @@ The admin page and the backup run as the user `printserver` (990:990). CUPS
 lets that user manage printers and jobs (`cupsd.conf`), not change CUPS's own
 settings. The page reads `/etc/printserver/outside-auth.conf` and can't write it.
 
+No part of a backup runs as root either. `printserver-backup-collect.service`
+copies `/etc/cups` and `/etc/printserver`, which are root's, as the user
+`printserver` with one capability, reading any file. It takes no input and
+can't see `/backup` or the network, and the backup that can hasn't got the
+capability.
+
 This still runs as root in the container, and why:
 
 | What | Why |
 |---|---|
 | `printserver-restart@.service` | "Restart" and "Rescan devices". The page creates an empty file with a fixed name, and systemd restarts that one service: CUPS, Avahi, AirSane or ipp-usb, nothing else. It has no capabilities and never reads the file. |
-| `printserver-backup-collect.service` | Copies `/etc/cups` and `/etc/printserver`, which only root can read, for the backup. It takes no input and can't see `/backup` or the network. |
 | `printserver-update`, `printserver-backup restore`, `printserver-admin reset-password`, `printserver-tls` | Only when you run them from the Proxmox host. They give root up before they touch the page's files. |
 | `printserver-tls sync` | Before Caddy starts: adds a new address of the container to the certificate. |
 | `printserver-firstboot` | Once per container: host keys, the CUPS login, the certificate authority. |
@@ -544,7 +550,7 @@ Caddy, Avahi and AirSane run as users of their own. `systemd-analyze security`
 |---|---|---|
 | `printserver-admin.service` | 9.4 | 1.8 |
 | `printserver-backup.service` | 9.4 | 1.5 |
-| `printserver-backup-collect.service` | – | 0.9 |
+| `printserver-backup-collect.service` | – | 0.6 |
 | `printserver-restart@.service` | – | 0.9 |
 | `ipp-usb-standalone.service` | 9.4 | 6.2 |
 | `printserver-update.service` | 9.4 | removed |

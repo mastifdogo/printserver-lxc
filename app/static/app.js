@@ -250,7 +250,7 @@ function renderOutside(o, conf) {
 // --- Updates: run from the Proxmox host; the page only says which version this is ---
 function renderUpdate(u) { $('update-installed').textContent = u.installed || 'unknown'; }
 
-// --- Settings → Backups: the page saves and asks, printserver-backup (root) does ---
+// --- Settings → Backups: the page saves and asks, printserver-backup.service does ---
 let backupFilled = false;
 let backupListed = false;
 const BACKUP_FIELDS = {server: 'backup-server', export: 'backup-export', directory: 'backup-directory', uid: 'backup-uid', gid: 'backup-gid', keep_days: 'backup-keep'};

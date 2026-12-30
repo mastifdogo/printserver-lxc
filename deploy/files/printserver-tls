@@ -152,7 +152,8 @@ $(if [ -n "$first_host" ]; then printf '\tdefault_sni %s' "$first_host"; else ec
 }
 
 # Plain HTTP: only the root certificate, so a new device can fetch it before
-# it trusts anything. Everything else is sent to HTTPS.
+# it trusts anything, and the health check from inside this container.
+# Everything else is sent to HTTPS.
 http:// {
 	@ca {
 		method GET HEAD
@@ -164,6 +165,18 @@ http:// {
 		header Content-Type application/x-x509-ca-cert
 		header Content-Disposition "attachment; filename=\\"$APP-root.crt\\""
 		file_server
+	}
+	# Updaters from before Caddy (up to v0.5.0) ask here whether the new version
+	# started. Without an answer they put the old one back, which then finds its
+	# ports taken by Caddy. Only from inside this container; it says the version.
+	@health {
+		method GET HEAD
+		path /health
+		host 127.0.0.1
+		remote_ip 127.0.0.1
+	}
+	handle @health {
+		reverse_proxy 127.0.0.1:$(app_port)
 	}
 	handle {
 		redir https://{host}{uri} 308

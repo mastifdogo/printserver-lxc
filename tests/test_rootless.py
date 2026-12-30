@@ -136,6 +136,11 @@ class Units(unittest.TestCase):
             self.assertEqual(u.one("CapabilityBoundingSet"), "CAP_NET_BIND_SERVICE", name)  # the NFS export's
         self.assertEqual(Unit("printserver-restart@.service").one("CapabilityBoundingSet"), "")
         collect = Unit("printserver-backup-collect.service")
+        self.assertEqual((collect.one("User"), collect.one("Group")), ("printserver", "printserver"))
+        for key in ("CapabilityBoundingSet", "AmbientCapabilities"):
+            self.assertEqual(collect[key], ["CAP_DAC_READ_SEARCH"])  # reads root's settings, writes nothing of root's
+        self.assertFalse([c for c in collect["ExecStart"] if c[0] in "+!"])
+        self.assertEqual(collect.one("PrivateNetwork"), "yes")
         self.assertEqual(collect.one("InaccessiblePaths"), "-/backup")
         self.assertNotIn("ReadWritePaths", collect)
 

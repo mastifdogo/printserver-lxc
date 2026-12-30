@@ -73,6 +73,7 @@ class Setup(unittest.TestCase):
             p = mock.patch.object(backup, k, v)
             p.start()
             self.addCleanup(p.stop)
+        os.mkdir(self.tmp.name + "/run", 0o700)  # the unit's RuntimeDirectory=
         backup.collect()  # as printserver-backup-collect.service does just before
         self.settings = {"server": "127.0.0.1", "export": "/mnt/tank/backups", "directory": "printserver",
                          "uid": 990, "gid": 990, "keep_days": 30}
@@ -368,15 +369,19 @@ class BeforeUpdate(Setup):
         self.assertIn("before updating v1.0.0 to v1.1.0", backup.read_status()["message"])
         self.assertEqual(len(self.backups()), 1)
 
-    def test_as_root_it_only_collects(self):
-        with mock.patch("os.geteuid", return_value=0), mock.patch.object(backup, "collect") as collect, \
+    def test_as_root_it_does_nothing_itself(self):
+        with mock.patch("os.geteuid", return_value=0), mock.patch.object(backup, "make_run_dir"), \
+                mock.patch.object(backup, "collect", side_effect=AssertionError("root collected")), \
                 mock.patch.object(backup, "backup_now", side_effect=AssertionError("root wrote the backup")), \
                 mock.patch.object(backup.service_user, "run", return_value=mock.Mock(returncode=0)) as run:
             self.assertEqual(backup.now("x"), 0)
-            collect.assert_called_once()
-            self.assertEqual(run.call_args[0][0][-2:], ["now", "x"])
-            with self.assertRaisesRegex(SystemExit, "does not run as root"):
-                backup.main(["printserver-backup"])
+            first, second = run.call_args_list
+            self.assertEqual((first[0][0][-1], first[1]["capability"]), ("collect", "dac_read_search"))
+            self.assertEqual(second[0][0][-2:], ["now", "x"])
+            self.assertNotIn("capability", second[1])  # the part that writes to the NAS can't read root's files
+            for command in ([], ["collect"]):
+                with self.assertRaisesRegex(SystemExit, "does not run as root"):
+                    backup.main(["printserver-backup"] + command)
 
     def test_without_roots_part_there_is_no_backup(self):
         backup.save_settings(self.settings)
