@@ -352,8 +352,8 @@ ones than the days to keep are removed.
   and asks (`/var/lib/printserver/backup-config/run-now`); the backup itself is
   `printserver-backup.service`, started by `printserver-backup.path` and
   `printserver-backup.timer`. It runs as the user `printserver` (990:990) and
-  writes the files; `printserver-backup-collect.service` first gathers what only
-  root can read. Its log: `journalctl -u printserver-backup`. By hand:
+  writes the files; `printserver-backup-collect.service`, the same user, first
+  gathers the settings that are root's. Its log: `journalctl -u printserver-backup`. By hand:
   `pct exec <ctid> -- printserver-backup now`.
 
 **Restoring:** press **Download** beside a backup, then on the Proxmox host:
@@ -525,12 +525,17 @@ The admin page and the backup run as the user `printserver` (990:990). CUPS
 lets that user manage printers and jobs (`cupsd.conf`), not change CUPS's own
 settings. The page reads `/etc/printserver/outside-auth.conf` and can't write it.
 
+No part of a backup runs as root either. `printserver-backup-collect.service`
+copies `/etc/cups` and `/etc/printserver`, which are root's, as the user
+`printserver` with one capability, reading any file. It takes no input and
+can't see `/backup` or the network, and the backup that can hasn't got the
+capability.
+
 This still runs as root in the container, and why:
 
 | What | Why |
 |---|---|
 | `printserver-restart@.service` | "Restart" and "Rescan devices". The page creates an empty file with a fixed name, and systemd restarts that one service: CUPS, Avahi, AirSane or ipp-usb, nothing else. It has no capabilities and never reads the file. |
-| `printserver-backup-collect.service` | Copies `/etc/cups` and `/etc/printserver`, which only root can read, for the backup. It takes no input and can't see `/backup` or the network. |
 | `printserver-update`, `printserver-backup restore`, `printserver-admin reset-password`, `printserver-tls` | Only when you run them from the Proxmox host. They give root up before they touch the page's files. |
 | `printserver-tls sync` | Before Caddy starts: adds a new address of the container to the certificate. |
 | `printserver-firstboot` | Once per container: host keys, the CUPS login, the certificate authority. |
@@ -544,7 +549,7 @@ Caddy, Avahi and AirSane run as users of their own. `systemd-analyze security`
 |---|---|---|
 | `printserver-admin.service` | 9.4 | 1.8 |
 | `printserver-backup.service` | 9.4 | 1.5 |
-| `printserver-backup-collect.service` | – | 0.9 |
+| `printserver-backup-collect.service` | – | 0.6 |
 | `printserver-restart@.service` | – | 0.9 |
 | `ipp-usb-standalone.service` | 9.4 | 6.2 |
 | `printserver-update.service` | 9.4 | removed |

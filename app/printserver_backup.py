@@ -12,11 +12,13 @@ else to an NFS export set on the admin page (Settings → Backups).
   printserver-backup collect        what printserver-backup-collect.service runs: gathers
                                     root's part of the setup for the next backup
 
-Root only collects: "collect" puts /etc/cups and /etc/printserver, which are
-root's, into COLLECTED, takes no input and has no access to /backup. The
-backup itself runs as the user printserver (uid 990): it adds what is its own
-(API tokens, the Raven Compact's calibration) and writes to /backup or the
-export. "now" run as root collects, then goes on as that user.
+No part of a backup runs as root; all of it is the user printserver (uid 990).
+"collect" puts /etc/cups and /etc/printserver, which are root's, into
+COLLECTED. For that it has one capability, reading any file
+(CAP_DAC_READ_SEARCH); it takes no input and its unit has no access to /backup
+or the network. The backup itself hasn't got that capability: it adds what is
+its own (API tokens, the Raven Compact's calibration) and writes to /backup or
+the export. "now" run as root starts both, one after the other, as that user.
 
 Each backup is a folder, printserver-<date>_<time><zone>, holding
 printserver-config.tar.gz: /etc/cups (printers, their PPDs, cupsd.conf),
@@ -69,7 +71,7 @@ PREFIX = "printserver"
 ARCHIVE = "printserver-config.tar.gz"
 DAY = 20 * 3600  # "once a night", with room for the timer's random delay
 
-# What root collects, relative to ROOT, and what it leaves out. (The files the admin page
+# What is collected, relative to ROOT, and what it leaves out. (The files the admin page
 # had in etc/printserver until it stopped running as root may still be there after an
 # upgrade, for going back to the version before: they are not the ones in use.)
 COLLECT = ["etc/cups", "etc/printserver"]
@@ -257,18 +259,13 @@ def _excluded(rel):
 
 
 def collect():
-    """Root's part of the setup into COLLECTED, readable by the backup's user. Regular
-    files and folders only. Replaced in one step; the last one is gone if this fails."""
-    d = os.path.dirname(COLLECTED)
-    gid = service_user.GID if os.geteuid() == 0 else -1
-    if not os.path.isdir(d):  # the unit's RuntimeDirectory= makes it otherwise
-        os.mkdir(d, 0o750)
-        os.chown(d, -1, gid)
+    """Root's part of the setup into COLLECTED, for this user only. Regular files and
+    folders only. Replaced in one step; the last one is gone if this fails."""
     tmp = COLLECTED + ".new"
     for old in (COLLECTED, tmp):
         if os.path.lexists(old):
             os.remove(old)
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640), "wb") as f, \
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f, \
             tarfile.open(fileobj=f, mode="w") as t:
         for top in COLLECT:
             for folder, dirs, files in os.walk(os.path.join(ROOT, top)):
@@ -280,10 +277,23 @@ def collect():
                     full = os.path.join(folder, name)
                     if not _excluded(rel + "/" + name) and os.path.isfile(full) and not os.path.islink(full):
                         t.add(full, arcname=rel + "/" + name, recursive=False)
-        if gid != -1 and os.fstat(f.fileno()).st_gid != gid:  # the unit runs with the group already
-            os.fchown(f.fileno(), -1, gid)
-        os.fchmod(f.fileno(), 0o640)
     os.replace(tmp, COLLECTED)
+
+
+def make_run_dir():
+    """COLLECTED's folder, as the collecting unit's RuntimeDirectory= makes it: the backup
+    user's own. Up to v0.8.5 it was root's, and stays so until the next restart."""
+    d = os.path.dirname(COLLECTED)
+    try:
+        os.mkdir(d, 0o700)
+    except FileExistsError:
+        pass
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchown(fd, service_user.UID, service_user.GID)
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 def own_files():
@@ -295,7 +305,7 @@ def own_files():
 
 
 def make_archive(path):
-    """printserver-config.tar.gz of what root collected and this user's own files;
+    """printserver-config.tar.gz of what was collected and this user's own files;
     returns how many files went in."""
     try:
         fresh = time.time() - os.path.getmtime(COLLECTED) < MAX_AGE
@@ -521,10 +531,13 @@ def restore(path):
 
 
 def now(reason=""):
-    """A backup by hand, or the updater's. As root: collects, then goes on as the backup's user."""
+    """A backup by hand, or the updater's. As root: starts the collecting and the backup as the backup's user."""
     if os.geteuid() == 0:
-        collect()
-        return service_user.run([sys.executable, os.path.abspath(__file__), "now", reason], timeout=900).returncode
+        make_run_dir()
+        program = [sys.executable, os.path.abspath(__file__)]
+        # If collecting fails, the backup says so on the admin page.
+        service_user.run(program + ["collect"], capability="dac_read_search", timeout=120)
+        return service_user.run(program + ["now", reason], timeout=900).returncode
     if not load_settings():
         print(NOT_SET, file=sys.stderr)
         return 3
@@ -544,19 +557,19 @@ def main(argv):
         sys.exit(__doc__)
     root = os.geteuid() == 0
     try:
-        if cmd in ("collect", "restore"):
+        if cmd == "restore":
             if not root:
-                sys.exit("printserver-backup: %s needs root" % cmd)
-            if cmd == "collect":
-                collect()
-            else:
-                print(restore(args[0]))
+                sys.exit("printserver-backup: restore needs root")
+            print(restore(args[0]))
             return
         if cmd == "now" and root:
             sys.exit(now(*args))
         if root:
             sys.exit("printserver-backup: the backup does not run as root (systemctl start printserver-backup, "
                      "or printserver-backup now)")
+        if cmd == "collect":
+            collect()
+            return
         lock = open(os.path.join(STATUS_DIR, ".lock"), "w")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
