@@ -295,7 +295,7 @@ def backup_to_nas(installed, latest):
     doesn't stop the update: the local backup was made."""
     program = os.path.join(os.path.dirname(os.path.abspath(__file__)), "printserver_backup.py")
     try:
-        p = subprocess.run([sys.executable, program, "now", "before updating %s to %s" % (installed, latest)],
+        p = subprocess.run([sys.executable, "-sE", program, "now", "before updating %s to %s" % (installed, latest)],
                            timeout=1200, stderr=subprocess.PIPE, text=True)
         code = p.returncode
         if code not in (0, 3):

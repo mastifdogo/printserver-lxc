@@ -661,17 +661,21 @@ class Sessions:
         self.tokens = {}
         self.attempts = []  # (time, address)
 
-    def new(self):
+    def new(self, password=None):
+        """password: the stored hash this sign-in was made with (stored_hash())."""
         token = secrets.token_urlsafe(32)
         with self.lock:
             now = time.time()
-            self.tokens = {t: e for t, e in self.tokens.items() if e > now}
-            self.tokens[token] = now + SESSION_HOURS * 3600
+            self.tokens = {t: e for t, e in self.tokens.items() if e[0] > now}
+            self.tokens[token] = (now + SESSION_HOURS * 3600, password)
         return token
 
-    def valid(self, token):
+    def valid(self, token, password=None):
+        """Signed in, and with the password that is still the one: a password set from the
+        Proxmox host (set-password, reset-password) ends the sign-ins made with the old one."""
         with self.lock:
-            return bool(token) and self.tokens.get(token, 0) > time.time()
+            end, made_with = self.tokens.get(token, (0, None)) if token else (0, None)
+            return end > time.time() and made_with == password
 
     def drop(self, token=None):
         with self.lock:
@@ -804,7 +808,7 @@ class Handler(BaseHTTPRequestHandler):
         if api_token is not None:
             if url.path not in API_TOKEN_PATHS:
                 return self.send_json({"error": "API tokens can't read this."}, 403)
-        elif not SESSIONS.valid(self.token()):
+        elif not SESSIONS.valid(self.token(), stored_hash()):
             return self.send_json({"error": "Log in first."}, 401)
         if url.path == "/api/me":
             return self.send_json({"must_change": os.path.exists(MUST_CHANGE), "hostname": socket.gethostname()})
@@ -874,10 +878,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "Cross-site request refused."}, 403)
         if self.headers.get("Transfer-Encoding"):
             return self.send_json({"error": "Send the request with a Content-Length."}, 411)
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = -1
+        # Digits only, as Caddy reads it: int() would also take "+5" and "1_0".
+        length = self.headers.get("Content-Length") or "0"
+        length = int(length) if re.fullmatch(r"[0-9]{1,9}", length) else -1
         if length < 0 or length > 65536:
             return self.send_json({"error": "Request too large."}, 413)
         data = self.rfile.read(length)
@@ -892,7 +895,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if url.path == "/api/login":
             return self.login(body)
-        if not SESSIONS.valid(self.token()):
+        if not SESSIONS.valid(self.token(), stored_hash()):
             return self.send_json({"error": "Log in first."}, 401)
         if url.path == "/api/password":
             return self.change_password(body)
@@ -930,7 +933,7 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(1)
             return self.send_json({"error": "Wrong password."}, 401)
         self.send_json({"ok": True, "must_change": os.path.exists(MUST_CHANGE)},
-                       extra=[self.cookie(SESSIONS.new(), SESSION_HOURS * 3600)])
+                       extra=[self.cookie(SESSIONS.new(stored), SESSION_HOURS * 3600)])
 
     def change_password(self, body):
         """Every other session ends; this browser stays signed in."""
@@ -944,7 +947,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return self.send_json({"error": str(e)[0].upper() + str(e)[1:] + "."}, 400)
         SESSIONS.drop()
-        cookie = self.cookie(SESSIONS.new(), SESSION_HOURS * 3600)
+        cookie = self.cookie(SESSIONS.new(stored_hash()), SESSION_HOURS * 3600)
         self.send_json({"ok": True}, extra=[cookie])
 
     def change(self, path, body):

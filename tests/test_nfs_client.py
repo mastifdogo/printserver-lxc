@@ -68,6 +68,8 @@ class Settings(unittest.TestCase):
         self.assertIsNone(nfs.folder_time(name, ["wiki"]))
         self.assertIsNone(nfs.folder_time("dms-2026-13-40_00-00-00+0000"))
         self.assertIsNone(nfs.folder_time(".dms-2026-11-11_20-30-00-0600.tmp"))
+        self.assertIsNone(nfs.folder_time(name + "\n"))  # a name ends where it ends
+        self.assertIsNone(nfs.SAFE_NAME.match("backup.tar.gz\n"))
 
 
 class Protocol(FakeServer):

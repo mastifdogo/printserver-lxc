@@ -19,7 +19,9 @@ RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 UMask=0077
 
-InaccessiblePaths=-/backup
+# Nor anything the page's user can write: this step reads root's files and must run
+# nothing of that user's (its home is /var/lib/printserver/admin).
+InaccessiblePaths=-/backup -/var/lib/printserver
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 AmbientCapabilities=CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes

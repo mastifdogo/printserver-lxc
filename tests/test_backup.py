@@ -358,8 +358,8 @@ class BeforeUpdate(Setup):
             with mock.patch("subprocess.run", return_value=mock.Mock(returncode=code, stderr="why")) as run:
                 self.assertIn(said, update.backup_to_nas("v1.0.0", "v1.1.0"))
             args = run.call_args[0][0]
-            self.assertEqual(os.path.basename(args[1]), "printserver_backup.py")
-            self.assertEqual(args[2:], ["now", "before updating v1.0.0 to v1.1.0"])
+            self.assertEqual((args[1], os.path.basename(args[2])), ("-sE", "printserver_backup.py"))
+            self.assertEqual(args[3:], ["now", "before updating v1.0.0 to v1.1.0"])
 
     def test_now(self):
         self.assertEqual(backup.now("x"), 3)  # nowhere to back up to
@@ -377,6 +377,7 @@ class BeforeUpdate(Setup):
             self.assertEqual(backup.now("x"), 0)
             first, second = run.call_args_list
             self.assertEqual((first[0][0][-1], first[1]["capability"]), ("collect", "dac_read_search"))
+            self.assertEqual(first[0][0][1], "-sE")  # nothing from the user's home runs with that capability
             self.assertEqual(second[0][0][-2:], ["now", "x"])
             self.assertNotIn("capability", second[1])  # the part that writes to the NAS can't read root's files
             for command in ([], ["collect"]):

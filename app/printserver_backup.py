@@ -534,7 +534,7 @@ def now(reason=""):
     """A backup by hand, or the updater's. As root: starts the collecting and the backup as the backup's user."""
     if os.geteuid() == 0:
         make_run_dir()
-        program = [sys.executable, os.path.abspath(__file__)]
+        program = service_user.PYTHON + [os.path.abspath(__file__)]
         # If collecting fails, the backup says so on the admin page.
         service_user.run(program + ["collect"], capability="dac_read_search", timeout=120)
         return service_user.run(program + ["now", reason], timeout=900).returncode

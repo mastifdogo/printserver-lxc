@@ -164,6 +164,24 @@ class FirstPassword(unittest.TestCase):
         self.assertEqual(self.call("/api/login", {"password": "abcd"}), (200, {"ok": True, "must_change": False}))
         self.assertNotIn(["chpasswd"], self.ran)  # CUPS's own login is not the page's to change
 
+    def test_a_password_set_from_the_host_ends_the_sign_ins_before_it(self):
+        admin.set_password("mine")
+        self.call("/api/login", {"password": "mine"})
+        self.assertEqual(self.call("/api/me")[0], 200)
+        admin.set_password("another")  # printserver-admin set-password, from the Proxmox host
+        self.assertEqual(self.call("/api/me")[0], 401)
+        self.assertEqual(self.call("/api/rescan", {})[0], 401)
+        self.call("/api/login", {"password": "another"})
+        self.assertEqual(self.call("/api/me")[0], 200)
+
+    def test_content_length_is_digits_only(self):
+        import socket
+        admin.set_password("mine")
+        for length, status in (("+2", b"413"), ("1_0", b"413"), ("2", b"401")):
+            with socket.create_connection(self.server.server_address) as s:
+                s.sendall(b"POST /api/rescan HTTP/1.1\r\nHost: x\r\nContent-Length: " + length.encode() + b"\r\n\r\n{}        ")
+                self.assertEqual(s.recv(100).split()[1], status, length)
+
     def test_the_page_cannot_update(self):
         admin.set_password("mine")
         self.call("/api/login", {"password": "mine"})
@@ -619,6 +637,12 @@ class Raven(unittest.TestCase):
         os.environ.pop("FAKE_PAGE", None)
         raven.connected = self.old_connected
         self.tmp.cleanup()
+
+    def test_numbers_no_browser_reads_are_left_out(self):
+        with open(raven.fringe_file(), "w") as f:
+            f.write("# dpi red blue\n150 nan 0.2\n300 0.31 -0.12\n600 inf 1\n")
+        self.assertEqual(raven.fringe_entries(), [{"dpi": 300.0, "red": 0.31, "blue": -0.12}])
+        json.dumps(raven.status(), allow_nan=False)
 
     def test_brightness_calibration(self):
         self.assertEqual(raven.status()["flat_next"], "warmup")

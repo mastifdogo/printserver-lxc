@@ -14,6 +14,7 @@ button. The profiles go to this page's calibration folder; links in
 /etc/sane.d (made by the installer) are where the backend finds them for every
 user, AirSane's included.
 """
+import math
 import os
 import struct
 import subprocess
@@ -77,7 +78,9 @@ def fringe_entries(path=None):
             for line in f:
                 parts = line.split()
                 if len(parts) == 3 and not line.startswith("#"):
-                    out.append({"dpi": float(parts[0]), "red": float(parts[1]), "blue": float(parts[2])})
+                    dpi, red, blue = (float(p) for p in parts)
+                    if all(math.isfinite(v) for v in (dpi, red, blue)):  # "nan" is no JSON a browser reads
+                        out.append({"dpi": dpi, "red": red, "blue": blue})
     except (OSError, ValueError):
         pass
     return out
@@ -251,7 +254,7 @@ def _remove(*paths):
 
 def _tool(name, args):
     try:
-        p = subprocess.run([sys.executable, os.path.join(TOOLS, name)] + args, capture_output=True, text=True, timeout=600)
+        p = subprocess.run([sys.executable, "-sE", os.path.join(TOOLS, name)] + args, capture_output=True, text=True, timeout=600)
     except subprocess.TimeoutExpired:
         raise RavenError("%s did not finish in ten minutes." % name)
     text = (p.stdout + p.stderr).strip()

@@ -7,6 +7,8 @@
 #
 # Safe to run again. It never touches the printers that were set up.
 set -eu
+# Whatever the caller's is: with umask 000 the programs' folder was writable by everyone.
+umask 022
 
 [ "$(id -u)" -eq 0 ] || { echo "install.sh: run as root" >&2; exit 1; }
 src=$(cd "$(dirname "$0")/.." && pwd)
@@ -111,8 +113,12 @@ rm -rf "$lib.old"
 # The Raven Compact's calibration tools sit beside the admin page that runs them.
 mkdir -p "$lib/raven"
 cp "$dep/raven/make-flatfield.py" "$dep/raven/measure-color-fringe.py" "$lib/raven/"
+# -s -E: Python otherwise also loads code from the home folder of whoever runs it
+# (~/.local/lib/python*/site-packages) and from PYTHON* variables. The page's user can
+# write to its home, and the step of a backup that runs as that user with the right to
+# read every file (printserver-backup-collect.service) must not run what is put there.
 for prog in admin update backup; do
-	printf '#!/bin/sh\nexec python3 %s/printserver_%s.py "$@"\n' "$lib" "$prog" >"/usr/local/sbin/printserver-$prog"
+	printf '#!/bin/sh\nexec python3 -sE %s/printserver_%s.py "$@"\n' "$lib" "$prog" >"/usr/local/sbin/printserver-$prog"
 	chmod 0755 "/usr/local/sbin/printserver-$prog"
 done
 install -m 0755 "$dep/files/printserver-status" /usr/local/bin/printserver-status

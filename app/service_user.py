@@ -14,6 +14,10 @@ import sys
 
 USER = "printserver"
 UID = GID = 990
+# How every program here is started: without the code Python would also load from the
+# home folder of whoever runs it, or from PYTHON* variables. The service user can write
+# to its home; what runs as that user with a capability must not run what is there.
+PYTHON = [sys.executable, "-sE"]
 
 
 class NoUser(Exception):

@@ -1010,8 +1010,9 @@ class Target:
 _HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?$|^\[[0-9A-Fa-f:]+\]$")
 _NAME_RE = re.compile(r'^[^\\/:*?"<>|;\x00-\x1f]{1,80}$')
 _CTRL_RE = re.compile(r"[\x00-\x1f]")
-SAFE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._ ()-]{0,127}$")
-_FOLDER_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._()+-]{0,127}$")
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._ ()-]{0,127}\Z")
+# \Z, not $: "$" also matches before a line break at the end of a name.
+_FOLDER_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._()+-]{0,127}\Z")
 
 
 def check_target(server: str, export: str, directory: str = "", uid: object = 990, gid: object = 990,
@@ -1148,7 +1149,7 @@ test_target.__test__ = False  # not a pytest test
 
 
 # Backup folders are named <prefix>-YYYY-MM-DD_HH-MM-SS+ZZZZ (local time and its UTC offset), as Ledger's.
-_FOLDER_RE = re.compile(r"^([a-z0-9_]+(?:-[a-z0-9_]+)*?)-(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})([+-])(\d{2})(\d{2})$")
+_FOLDER_RE = re.compile(r"^([a-z0-9_]+(?:-[a-z0-9_]+)*?)-(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})([+-])(\d{2})(\d{2})\Z")
 
 
 def backup_folder_name(prefix: str, at: datetime | None = None) -> str:

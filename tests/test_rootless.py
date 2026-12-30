@@ -128,6 +128,28 @@ class Units(unittest.TestCase):
                                           "/usr/bin/systemctl restart %i.service"])
         self.assertEqual(Unit("printserver-restart@.path")["PathExists"], ["/var/lib/printserver/actions/restart-%i"])
 
+    def test_no_program_loads_code_from_its_users_home(self):
+        """Python loads ~/.local/lib/python*/site-packages, and the page's user can write to its
+        home. The collecting step runs as that user and may read every file."""
+        installer = read(os.path.join(REPO, "deploy", "install.sh"))
+        self.assertIn("exec python3 -sE %s/printserver_%s.py", installer)
+        self.assertNotRegex(installer, r"exec python3 (?!-sE )")
+        self.assertRegex(installer, r"(?m)^umask 022$")
+        for name in ("printserver_backup.py", "printserver_update.py", "printserver_raven.py", "printserver_admin.py"):
+            self.assertNotRegex(read(os.path.join(REPO, "app", name)), r"\[sys\.executable, (?!\"-sE\")", name)
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        site = subprocess.run([sys.executable, "-c", "import site; print(site.getusersitepackages())"],
+                              env=dict(os.environ, HOME=home), capture_output=True, text=True).stdout.strip()
+        self.assertTrue(site.startswith(home), site)
+        os.makedirs(site)
+        with open(os.path.join(site, "usercustomize.py"), "w") as f:
+            f.write("print('ran code from the home folder')\n")
+        env = dict(os.environ, HOME=home, PYTHONPATH=site)
+        for flags, ran in (([], True), (["-sE"], False)):
+            out = subprocess.run([sys.executable] + flags + ["-c", "pass"], env=env, capture_output=True, text=True).stdout
+            self.assertEqual("ran code" in out, ran, flags)
+
     def test_who_runs_as_what(self):
         for name in ("printserver-admin.service", "printserver-backup.service"):
             u = Unit(name)
@@ -141,7 +163,8 @@ class Units(unittest.TestCase):
             self.assertEqual(collect[key], ["CAP_DAC_READ_SEARCH"])  # reads root's settings, writes nothing of root's
         self.assertFalse([c for c in collect["ExecStart"] if c[0] in "+!"])
         self.assertEqual(collect.one("PrivateNetwork"), "yes")
-        self.assertEqual(collect.one("InaccessiblePaths"), "-/backup")
+        # It sees neither the NAS nor anything its own user can write (that user's home included).
+        self.assertEqual(collect.one("InaccessiblePaths").split(), ["-/backup", "-/var/lib/printserver"])
         self.assertNotIn("ReadWritePaths", collect)
 
     def test_hardened(self):
