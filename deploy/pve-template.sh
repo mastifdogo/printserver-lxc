@@ -5,7 +5,7 @@
 #
 #   sh pve-template.sh download         # the template, into /var/lib/vz/template/cache
 #   pct create <ctid> local:vztmpl/debian-13-myapp_amd64.tar.zst ...
-#   sh pve-template.sh token <ctid>     # the token, into the container
+#   sh pve-template.sh token <ctid>     # the token, into the container; also gives it this host's time zone
 #   pct start <ctid>
 #   sh pve-template.sh update <ctid>  # install the newest release, now and later
 #   sh pve-template.sh backup <ctid> <host-folder>   # a NAS folder for backups, at /backup
@@ -100,6 +100,11 @@ give_token() {
 		printf '%s\n' "$TOKEN" | pct exec "$ctid" -- sh -c "umask 077 && mkdir -p /etc/$APP && cat >/etc/$APP/github-token.tmp && mv /etc/$APP/github-token.tmp /etc/$APP/github-token"
 		echo "Saved the token in container $ctid. The next update uses it: sh $0 update $ctid"
 		return
+	fi
+	# A new container is on UTC until it is told otherwise: give it this host's
+	# time zone, unless one was chosen. Proxmox applies it at every start.
+	if ! pct config "$ctid" | grep -q '^timezone:'; then
+		pct set "$ctid" --timezone host || echo "Note: could not set the time zone; the container stays on UTC (pct set $ctid --timezone <Area/City>)." >&2
 	fi
 	# Stopped (just created): write into its root filesystem, owned by the
 	# container's root (a mapped uid in an unprivileged container).

@@ -59,8 +59,11 @@ into the Proxmox host into a network one:
    pct create <ctid> local:vztmpl/debian-13-printserver_amd64.tar.zst \
      --hostname printserver --unprivileged 1 --features nesting=1 \
      --cores 1 --memory 512 --swap 256 --rootfs local-lvm:4 \
-     --net0 name=eth0,bridge=vmbr0,ip=dhcp --password
+     --net0 name=eth0,bridge=vmbr0,ip=dhcp --timezone host --password
    ```
+
+   `--timezone host` gives the container this host's time zone; without it
+   the container is on UTC (the token step below sets it too).
 
 3. **Pass the USB device and Tailscale's network device in.** A template
    can't carry this; it is set on the host, once. In the node's shell:
