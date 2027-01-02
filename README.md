@@ -375,12 +375,19 @@ Then it restarts CUPS and the scanners.
 
 ## Tailscale
 
-Inside the container (`pct enter <ctid>`):
+On the Proxmox host:
 
 ```sh
-tailscale up
+curl -fsSLO https://raw.githubusercontent.com/mastifdogo/claudeskills/main/plugin/skills/proxmox-lxc-template/assets/pve-tailscale.sh
+sh pve-tailscale.sh <ctid>
 ```
 
+It restarts the container once (to pass `/dev/net/tun` in), installs Tailscale,
+shows a link to sign in with, and adds the container's Tailscale address and name
+to the certificate. Without a number it lists this host's containers and which
+have Tailscale.
+
+Or, inside the container (`pct enter <ctid>`), `tailscale up`,
 and open the link it prints. Then, from any device on your tailnet:
 
 - admin page: `https://printserver.<your-tailnet>.ts.net/`, after
